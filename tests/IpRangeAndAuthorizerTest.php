@@ -30,11 +30,19 @@ final class IpRangeAndAuthorizerTest extends TestCase
             '192.168.1.50',
             '224.0.0.1',
             '255.255.255.255',
+            '192.88.99.1',
             '::',
             '::1',
+            '::127.0.0.1',
+            '::169.254.169.254',
+            '::ffff:0:127.0.0.1',
+            '2001:10::1',
+            '2001:20::1',
+            'fec0::1',
             'fc00::1',
             'fd12:3456:789a::1',
             'fe80::1',
+            'fe80::1%eth0',
             'ff02::1',
             '64:ff9b::127.0.0.1',
             '::ffff:127.0.0.1',
@@ -45,6 +53,12 @@ final class IpRangeAndAuthorizerTest extends TestCase
         foreach ($blocked as $addr) {
             self::assertTrue(IpRangeMatcher::isNonPublic($addr), "Expected non-public rejection for {$addr}");
         }
+        self::assertSame('fe80::1', IpRangeMatcher::normalizeIp('fe80::1%eth0'));
+        self::assertTrue(IpRangeMatcher::isLoopbackOrUnspecified('127.0.0.1'));
+        self::assertTrue(IpRangeMatcher::isLoopbackOrUnspecified('0.0.0.0'));
+        self::assertTrue(IpRangeMatcher::isLoopbackOrUnspecified('::1'));
+        self::assertTrue(IpRangeMatcher::isLoopbackOrUnspecified('::'));
+        self::assertFalse(IpRangeMatcher::isLoopbackOrUnspecified('93.184.216.34'));
 
         // Public global addresses must be allowed.
         foreach (['1.1.1.1', '8.8.8.8', '93.184.216.34', '2606:4700:4700::1111'] as $pub) {

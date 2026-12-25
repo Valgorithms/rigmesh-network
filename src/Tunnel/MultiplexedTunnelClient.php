@@ -44,6 +44,9 @@ final class MultiplexedTunnelClient
     private readonly PathConnector $pathConnector;
     private readonly FrameCodec $codec;
     private readonly TrafficProfileConfig $profileConfig;
+    private readonly float $handshakeTimeoutSeconds;
+    private readonly float $openStreamTimeoutSeconds;
+    private readonly int $maxMissedKeepalives;
 
     private ?ConnectionInterface $conn = null;
     private ?SecureSession $txSession = null;
@@ -51,7 +54,9 @@ final class MultiplexedTunnelClient
     private ?StreamMultiplexer $mux = null;
     private ?NetworkPathKind $activePathKind = null;
     private ?TimerInterface $keepaliveTimer = null;
+    private ?TimerInterface $handshakeTimer = null;
     private int $keepaliveSeq = 0;
+    private int $missedKeepalives = 0;
     private int $rekeyEpoch = 0;
     private bool $rekeyPending = false;
     private int $bytesTx = 0;
@@ -70,11 +75,17 @@ final class MultiplexedTunnelClient
         ?LoopInterface $loop = null,
         ?PathConnector $pathConnector = null,
         ?FrameCodec $codec = null,
+        float $handshakeTimeoutSeconds = 5.0,
+        float $openStreamTimeoutSeconds = 10.0,
+        int $maxMissedKeepalives = 3,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->pathConnector = $pathConnector ?? new PathConnector($this->loop);
         $this->codec = $codec ?? new FrameCodec();
         $this->profileConfig = TrafficProfileConfig::forProfile($profile);
+        $this->handshakeTimeoutSeconds = max(0.25, $handshakeTimeoutSeconds);
+        $this->openStreamTimeoutSeconds = max(0.25, $openStreamTimeoutSeconds);
+        $this->maxMissedKeepalives = max(1, $maxMissedKeepalives);
     }
 
     public function isReady(): bool
@@ -174,6 +185,13 @@ final class MultiplexedTunnelClient
                     }
                 };
 
+                $this->handshakeTimer = $this->loop->addTimer($this->handshakeTimeoutSeconds, function () use ($fail): void {
+                    $this->handshakeTimer = null;
+                    if ($this->rxSession === null) {
+                        $fail('Handshake timed out.');
+                    }
+                });
+
                 $conn->on('close', static function () use ($fail): void {
                     $fail('Peer transport closed.');
                 });
@@ -205,6 +223,10 @@ final class MultiplexedTunnelClient
                                 $established = $handshake->complete($frame->header);
                                 $this->txSession = $established;
                                 $this->rxSession = $established;
+                                if ($this->handshakeTimer !== null) {
+                                    $this->loop->cancelTimer($this->handshakeTimer);
+                                    $this->handshakeTimer = null;
+                                }
                             } catch (Throwable $e) {
                                 $fail('Handshake verification failed: ' . $e->getMessage());
 
@@ -243,6 +265,7 @@ final class MultiplexedTunnelClient
                             return;
                         }
 
+                        $this->missedKeepalives = 0;
                         $op = (string) ($inner->header['op'] ?? '');
                         if ($op === NetControlFrame::OP_MUX_DATA) {
                             $this->bytesRx += strlen($inner->payload);
@@ -256,9 +279,14 @@ final class MultiplexedTunnelClient
                         } elseif ($op === NetControlFrame::OP_KEEPALIVE) {
                             $this->sendEncrypted(NetControlFrame::keepaliveAck((int) ($inner->header['seq'] ?? 0)));
                         } elseif ($op === NetControlFrame::OP_KEEPALIVE_ACK) {
-                            // Keepalive acknowledged.
+                            // Keepalive acknowledged ($missedKeepalives already reset).
                         } elseif ($op === NetControlFrame::OP_REKEY_ACK) {
-                            $epoch = max(1, (int) ($inner->header['epoch'] ?? 1));
+                            $epoch = (int) ($inner->header['epoch'] ?? 0);
+                            if ($epoch <= $this->rekeyEpoch) {
+                                $fail('Invalid rekey acknowledgement epoch.');
+
+                                return;
+                            }
                             $this->rxSession = $this->rxSession->rekey($epoch);
                             $this->rekeyEpoch = $epoch;
                             $this->rekeyPending = false;
@@ -299,21 +327,41 @@ final class MultiplexedTunnelClient
             $ready = false;
             $settled = false;
             $ctrlBuf = '';
+            /** @var TimerInterface|null $openTimer */
+            $openTimer = null;
 
-            $stream->onReset(static function () use (&$settled, $deferred): void {
+            $cancelOpenTimer = function () use (&$openTimer): void {
+                if ($openTimer !== null) {
+                    $this->loop->cancelTimer($openTimer);
+                    $openTimer = null;
+                }
+            };
+
+            $openTimer = $this->loop->addTimer($this->openStreamTimeoutSeconds, static function () use (&$settled, &$openTimer, $stream, $deferred): void {
+                $openTimer = null;
                 if (!$settled) {
                     $settled = true;
+                    $stream->reset();
+                    $deferred->reject(new RuntimeException('Stream open timed out waiting for net.ready.'));
+                }
+            });
+
+            $stream->onReset(static function () use (&$settled, $cancelOpenTimer, $deferred): void {
+                if (!$settled) {
+                    $settled = true;
+                    $cancelOpenTimer();
                     $deferred->reject(new RuntimeException('Stream reset by peer before ready.'));
                 }
             });
-            $stream->onClose(static function () use (&$settled, $deferred): void {
+            $stream->onClose(static function () use (&$settled, $cancelOpenTimer, $deferred): void {
                 if (!$settled) {
                     $settled = true;
+                    $cancelOpenTimer();
                     $deferred->reject(new RuntimeException('Stream closed by peer before ready.'));
                 }
             });
 
-            $stream->onData(function (string $chunk) use ($stream, &$ready, &$settled, &$ctrlBuf, $deferred): void {
+            $stream->onData(function (string $chunk) use ($stream, &$ready, &$settled, &$ctrlBuf, $cancelOpenTimer, $deferred): void {
                 if ($ready || $settled) {
                     return;
                 }
@@ -322,6 +370,7 @@ final class MultiplexedTunnelClient
                     $frames = $this->codec->drain($ctrlBuf);
                 } catch (Throwable $e) {
                     $settled = true;
+                    $cancelOpenTimer();
                     $stream->reset();
                     $deferred->reject(new RuntimeException('Malformed control reply: ' . $e->getMessage()));
 
@@ -336,6 +385,7 @@ final class MultiplexedTunnelClient
                 if ($op === NetControlFrame::OP_READY) {
                     $ready = true;
                     $settled = true;
+                    $cancelOpenTimer();
                     $trailing = $ctrlBuf;
                     $ctrlBuf = '';
                     $deferred->resolve(['stream' => $stream, 'trailing_bytes' => $trailing]);
@@ -344,6 +394,7 @@ final class MultiplexedTunnelClient
                 }
 
                 $settled = true;
+                $cancelOpenTimer();
                 $code = (string) ($reply->header['code'] ?? 'policy_denied');
                 $msg = (string) ($reply->header['error'] ?? 'Remote peer rejected stream.');
                 $stream->close();
@@ -403,14 +454,25 @@ final class MultiplexedTunnelClient
             return;
         }
         $this->keepaliveTimer = $this->loop->addPeriodicTimer((float) $this->profileConfig->keepaliveSeconds, function (): void {
-            if ($this->isReady()) {
-                $this->sendEncrypted(NetControlFrame::keepalive(++$this->keepaliveSeq));
+            if (!$this->isReady()) {
+                return;
             }
+            if ($this->missedKeepalives >= $this->maxMissedKeepalives) {
+                $this->resetTransportState();
+
+                return;
+            }
+            $this->missedKeepalives++;
+            $this->sendEncrypted(NetControlFrame::keepalive(++$this->keepaliveSeq));
         });
     }
 
     private function resetTransportState(): void
     {
+        if ($this->handshakeTimer !== null) {
+            $this->loop->cancelTimer($this->handshakeTimer);
+            $this->handshakeTimer = null;
+        }
         if ($this->keepaliveTimer !== null) {
             $this->loop->cancelTimer($this->keepaliveTimer);
             $this->keepaliveTimer = null;
@@ -423,5 +485,6 @@ final class MultiplexedTunnelClient
         $this->rxSession = null;
         $this->connectPromise = null;
         $this->rekeyPending = false;
+        $this->missedKeepalives = 0;
     }
 }

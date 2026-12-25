@@ -354,4 +354,72 @@ final class NetworkIntegrationTest extends TestCase
         $exitServer->close();
         $mockPublicServer->close();
     }
+
+    public function testBandwidthPacingPreservesStrictFifoByteOrderAndDefersEof(): void
+    {
+        $loop = new StreamSelectLoop();
+        // Server that sends a bursty 40 KB numbered payload larger than the 16 KB token-bucket burst and immediately closes.
+        $expected = '';
+        for ($i = 0; $i < 2_500; $i++) {
+            $expected .= sprintf('%015d|', $i); // 2,500 * 16 = 40,000 bytes
+        }
+
+        $source = new SocketServer('127.0.0.1:0', [], $loop);
+        $sourcePort = (int) parse_url((string) $source->getAddress(), PHP_URL_PORT);
+        $source->on('connection', static function (ConnectionInterface $conn) use ($expected): void {
+            // Write in varied chunk sizes (large then small) to verify delayed writes cannot reorder.
+            $conn->write(substr($expected, 0, 24_000));
+            $conn->write(substr($expected, 24_000, 1_000));
+            $conn->write(substr($expected, 25_000, 14_000));
+            $conn->end(substr($expected, 39_000));
+        });
+
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'laptop', [CapabilityScope::NetTunnelLoopback]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'host', [CapabilityScope::NetObserve]);
+
+        // 800 kbps = 100 KB/s (burst ~25 KB), so 40 KB forces pacing delays while finishing in ~0.2s.
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::NetTunnelLoopback],
+            allowedTunnelPorts: [$sourcePort],
+            maxProxyBitrateKbps: 800,
+        );
+
+        $server = new NetworkServer($serverId, $serverTrust, $policy, $loop);
+        $addr = $server->listen('127.0.0.1:0');
+
+        $client = new NetworkClient($clientId, $clientTrust, $loop);
+        $client->registerPeer($serverId->peerId, [new PathCandidate(NetworkPathKind::DirectLanTcp, $addr)]);
+        $fwd = $client->openPortForward($serverId->peerId, 0, NetworkRouteKind::Loopback, '127.0.0.1', $sourcePort);
+
+        $received = '';
+        $eofReached = false;
+        $timer = $loop->addTimer(5.0, static fn () => $loop->stop());
+        $connector = new Connector(['dns' => false, 'timeout' => 3.0], $loop);
+        $connector->connect('127.0.0.1:' . $fwd->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$received, &$eofReached, $loop): void {
+                $conn->on('data', static function (string $c) use (&$received): void {
+                    $received .= $c;
+                });
+                $conn->on('close', static function () use (&$eofReached, $loop): void {
+                    $eofReached = true;
+                    $loop->stop();
+                });
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($timer);
+
+        self::assertTrue($eofReached);
+        self::assertSame(strlen($expected), strlen($received));
+        self::assertSame($expected, $received, 'Paced writes must preserve strict FIFO byte order without truncation.');
+
+        $client->closeAll();
+        $server->close();
+        $source->close();
+    }
 }

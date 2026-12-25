@@ -7,6 +7,7 @@ namespace Valgorithms\Rigmesh\Network\Tunnel;
 use InvalidArgumentException;
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
+use React\EventLoop\TimerInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\Connector;
 use React\Socket\ConnectorInterface;
@@ -51,12 +52,16 @@ use Valgorithms\Rigmesh\Transport\Mux\StreamMultiplexer;
  */
 final class MultiplexedTunnelServer
 {
+    private const int PACED_HIGH_WATER_BYTES = 262_144;
+    private const int PACED_LOW_WATER_BYTES = 65_536;
+
     private readonly LoopInterface $loop;
     private readonly ConnectorInterface $dialConnector;
     private readonly FrameCodec $codec;
     private readonly TargetAuthorizer $authorizer;
     private readonly TokenBucketLimiter $limiter;
     private readonly TrafficProfileConfig $profileConfig;
+    private readonly float $handshakeTimeoutSeconds;
 
     private ?ServerInterface $tcpServer = null;
     private ?ServerInterface $tlsServer = null;
@@ -93,6 +98,7 @@ final class MultiplexedTunnelServer
         private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
         bool $allowTestNonPublicOverride = false,
         ?FrameCodec $codec = null,
+        float $handshakeTimeoutSeconds = 5.0,
     ) {
         $this->loop = $loop ?? Loop::get();
         // Always dial literal resolved IPs directly with DNS disabled to eliminate TOCTOU DNS rebinding.
@@ -105,6 +111,7 @@ final class MultiplexedTunnelServer
         );
         $this->limiter = new TokenBucketLimiter($policy->maxProxyBitrateKbps);
         $this->profileConfig = TrafficProfileConfig::forProfile($defaultProfile);
+        $this->handshakeTimeoutSeconds = max(0.25, $handshakeTimeoutSeconds);
     }
 
     public function setHostEnvironmentState(bool $onBattery, int $batteryPercent = 100, bool $onMeteredNetwork = false): void
@@ -334,17 +341,30 @@ final class MultiplexedTunnelServer
         /** @var StreamMultiplexer|null $mux */
         $mux = null;
         $closed = false;
+        $rekeyEpoch = 0;
+        /** @var TimerInterface|null $handshakeTimer */
+        $handshakeTimer = null;
 
-        $cleanup = function () use (&$closed, $connId, $conn, &$mux): void {
+        $cleanup = function () use (&$closed, $connId, $conn, &$mux, &$handshakeTimer): void {
             if ($closed) {
                 return;
             }
             $closed = true;
+            if ($handshakeTimer !== null) {
+                $this->loop->cancelTimer($handshakeTimer);
+                $handshakeTimer = null;
+            }
             unset($this->peerConnections[$connId], $this->muxers[$connId]);
             $mux?->closeAll();
             $mux = null;
             $conn->close();
         };
+
+        $handshakeTimer = $this->loop->addTimer($this->handshakeTimeoutSeconds, static function () use (&$rxSession, $cleanup): void {
+            if ($rxSession === null) {
+                $cleanup();
+            }
+        });
 
         $sendEncrypted = function (Frame $inner) use ($conn, &$txSession): void {
             if ($txSession === null) {
@@ -366,6 +386,8 @@ final class MultiplexedTunnelServer
             &$rxSession,
             &$mux,
             &$closed,
+            &$rekeyEpoch,
+            &$handshakeTimer,
             $cleanup,
             $sendEncrypted,
         ): void {
@@ -403,6 +425,10 @@ final class MultiplexedTunnelServer
                         $established = $handshake->complete($frame->header);
                         $txSession = $established;
                         $rxSession = $established;
+                        if ($handshakeTimer !== null) {
+                            $this->loop->cancelTimer($handshakeTimer);
+                            $handshakeTimer = null;
+                        }
                         $conn->write($this->codec->encode(new Frame(['op' => 'handshake_hello', ...$handshake->createHello()])));
                     } catch (Throwable $e) {
                         $conn->end($this->codec->encode(new Frame([
@@ -457,7 +483,13 @@ final class MultiplexedTunnelServer
                 } elseif ($op === NetControlFrame::OP_KEEPALIVE) {
                     $sendEncrypted(NetControlFrame::keepaliveAck((int) ($inner->header['seq'] ?? 0)));
                 } elseif ($op === NetControlFrame::OP_REKEY) {
-                    $epoch = max(1, (int) ($inner->header['epoch'] ?? 1));
+                    $epoch = (int) ($inner->header['epoch'] ?? 0);
+                    if ($epoch <= $rekeyEpoch) {
+                        $cleanup();
+
+                        return;
+                    }
+                    $rekeyEpoch = $epoch;
                     // Client already switched its TX epoch; switch server RX now, send ack under old TX, then switch server TX.
                     $rxSession = $rxSession->rekey($epoch);
                     $sendEncrypted(NetControlFrame::rekeyAck($epoch));
@@ -483,11 +515,39 @@ final class MultiplexedTunnelServer
         /** @var ConnectionInterface|null $target */
         $target = null;
 
-        $cleanup = function () use (&$streamClosed, $stream, &$target): void {
+        // Per-direction strict-FIFO paced write queues so TokenBucketLimiter never reorders TCP bytes
+        // or sends EOF before buffered chunks finish draining.
+        /** @var list<string> $rxQueue */
+        $rxQueue = [];
+        /** @var TimerInterface|null $rxTimer */
+        $rxTimer = null;
+        $rxEofPending = false;
+
+        /** @var list<string> $txQueue */
+        $txQueue = [];
+        $txQueuedBytes = 0;
+        /** @var TimerInterface|null $txTimer */
+        $txTimer = null;
+        $txEofPending = false;
+        $targetClosed = false;
+        $targetPaused = false;
+
+        $cleanup = function () use (&$streamClosed, $stream, &$target, &$rxTimer, &$txTimer, &$rxQueue, &$txQueue, &$txQueuedBytes): void {
             if ($streamClosed) {
                 return;
             }
             $streamClosed = true;
+            if ($rxTimer !== null) {
+                $this->loop->cancelTimer($rxTimer);
+                $rxTimer = null;
+            }
+            if ($txTimer !== null) {
+                $this->loop->cancelTimer($txTimer);
+                $txTimer = null;
+            }
+            $rxQueue = [];
+            $txQueue = [];
+            $txQueuedBytes = 0;
             $this->activeStreams = max(0, $this->activeStreams - 1);
             if ($target !== null) {
                 unset($this->targetConnections[spl_object_id($target)]);
@@ -496,6 +556,104 @@ final class MultiplexedTunnelServer
             }
             if (!$stream->isClosed()) {
                 $stream->close();
+            }
+        };
+
+        $pumpRx = null;
+        $pumpRx = function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, &$rxEofPending, &$pumpRx): void {
+            if ($streamClosed || $rxTimer !== null || $target === null) {
+                return;
+            }
+            while ($rxQueue !== []) {
+                $chunk = $rxQueue[0];
+                $delay = $this->limiter->consume(strlen($chunk));
+                if ($delay > 0.0) {
+                    $rxTimer = $this->loop->addTimer($delay, static function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, &$pumpRx): void {
+                        $rxTimer = null;
+                        if ($streamClosed || $target === null || $rxQueue === []) {
+                            return;
+                        }
+                        $head = array_shift($rxQueue);
+                        $target->write($head);
+                        $pumpRx();
+                    });
+
+                    return;
+                }
+                array_shift($rxQueue);
+                $target->write($chunk);
+            }
+            if ($rxEofPending) {
+                $rxEofPending = false;
+                $target->end();
+            }
+        };
+
+        $pumpTx = null;
+        $pumpTx = function () use (
+            $stream,
+            &$streamClosed,
+            &$target,
+            &$txQueue,
+            &$txQueuedBytes,
+            &$txTimer,
+            &$txEofPending,
+            &$targetClosed,
+            &$targetPaused,
+            &$pumpTx,
+            $cleanup,
+        ): void {
+            if ($streamClosed || $txTimer !== null) {
+                return;
+            }
+            $deliver = static function (string $chunk) use ($stream, &$streamClosed, &$target, &$txQueuedBytes, &$targetPaused): bool {
+                $txQueuedBytes = max(0, $txQueuedBytes - strlen($chunk));
+                if ($targetPaused && $target !== null && $txQueuedBytes <= self::PACED_LOW_WATER_BYTES) {
+                    $targetPaused = false;
+                    $target->resume();
+                }
+                if ($streamClosed || $stream->isLocalClosed() || $stream->isReset()) {
+                    return false;
+                }
+                try {
+                    $stream->write($chunk);
+                } catch (Throwable) {
+                    return false;
+                }
+
+                return true;
+            };
+
+            while ($txQueue !== []) {
+                $chunk = $txQueue[0];
+                $delay = $this->limiter->consume(strlen($chunk));
+                if ($delay > 0.0) {
+                    $txTimer = $this->loop->addTimer($delay, static function () use (&$streamClosed, &$txQueue, &$txTimer, $deliver, &$pumpTx): void {
+                        $txTimer = null;
+                        if ($streamClosed || $txQueue === []) {
+                            return;
+                        }
+                        $head = array_shift($txQueue);
+                        if ($deliver($head)) {
+                            $pumpTx();
+                        }
+                    });
+
+                    return;
+                }
+                array_shift($txQueue);
+                if (!$deliver($chunk)) {
+                    return;
+                }
+            }
+            if ($txEofPending) {
+                $txEofPending = false;
+                if (!$streamClosed && !$stream->isLocalClosed() && !$stream->isReset()) {
+                    $stream->close();
+                }
+                if ($targetClosed) {
+                    $cleanup();
+                }
             }
         };
 
@@ -511,10 +669,14 @@ final class MultiplexedTunnelServer
         };
 
         $stream->onReset($cleanup);
-        $stream->onClose(static function () use (&$remoteEof, &$ready, &$target): void {
+        $stream->onClose(static function () use (&$remoteEof, &$ready, &$target, &$rxQueue, &$rxTimer, &$rxEofPending): void {
             $remoteEof = true;
             if ($ready && $target !== null) {
-                $target->end();
+                if ($rxQueue !== [] || $rxTimer !== null) {
+                    $rxEofPending = true;
+                } else {
+                    $target->end();
+                }
             }
         });
 
@@ -528,6 +690,16 @@ final class MultiplexedTunnelServer
             &$openBuffer,
             &$earlyAppBytes,
             &$target,
+            &$rxQueue,
+            &$rxEofPending,
+            &$txQueue,
+            &$txQueuedBytes,
+            &$txTimer,
+            &$txEofPending,
+            &$targetClosed,
+            &$targetPaused,
+            $pumpRx,
+            $pumpTx,
             $cleanup,
             $failStream,
         ): void {
@@ -542,7 +714,8 @@ final class MultiplexedTunnelServer
 
             if ($ready && $target !== null) {
                 $this->bytesRx += strlen($chunk);
-                $this->writePaced($target, $chunk, $streamClosed);
+                $rxQueue[] = $chunk;
+                $pumpRx();
 
                 return;
             }
@@ -634,6 +807,16 @@ final class MultiplexedTunnelServer
                     &$remoteEof,
                     &$earlyAppBytes,
                     &$target,
+                    &$rxQueue,
+                    &$rxEofPending,
+                    &$txQueue,
+                    &$txQueuedBytes,
+                    &$txTimer,
+                    &$txEofPending,
+                    &$targetClosed,
+                    &$targetPaused,
+                    $pumpRx,
+                    $pumpTx,
                     $cleanup,
                     $failStream,
                 ): void {
@@ -660,6 +843,16 @@ final class MultiplexedTunnelServer
                             &$remoteEof,
                             &$earlyAppBytes,
                             &$target,
+                            &$rxQueue,
+                            &$rxEofPending,
+                            &$txQueue,
+                            &$txQueuedBytes,
+                            &$txTimer,
+                            &$txEofPending,
+                            &$targetClosed,
+                            &$targetPaused,
+                            $pumpRx,
+                            $pumpTx,
                             $cleanup,
                         ): void {
                             if ($streamClosed || $this->policy->isEmergencyStopped()) {
@@ -671,7 +864,15 @@ final class MultiplexedTunnelServer
                             $this->targetConnections[spl_object_id($conn)] = $conn;
                             $ready = true;
 
-                            $conn->on('data', function (string $data) use ($stream, &$streamClosed): void {
+                            $conn->on('data', function (string $data) use (
+                                $stream,
+                                $conn,
+                                &$streamClosed,
+                                &$txQueue,
+                                &$txQueuedBytes,
+                                &$targetPaused,
+                                $pumpTx,
+                            ): void {
                                 if ($streamClosed || $data === '' || $stream->isLocalClosed() || $stream->isReset()) {
                                     return;
                                 }
@@ -680,29 +881,38 @@ final class MultiplexedTunnelServer
 
                                     return;
                                 }
-                                $this->bytesTx += strlen($data);
-                                $delay = $this->limiter->consume(strlen($data));
-                                $writeChunk = static function () use ($stream, $data, &$streamClosed): void {
-                                    if (!$streamClosed && !$stream->isLocalClosed() && !$stream->isReset()) {
-                                        try {
-                                            $stream->write($data);
-                                        } catch (Throwable) {
-                                            // Stream closed concurrently.
-                                        }
-                                    }
-                                };
-                                if ($delay > 0.0) {
-                                    $this->loop->addTimer($delay, $writeChunk);
-                                } else {
-                                    $writeChunk();
+                                $len = strlen($data);
+                                $this->bytesTx += $len;
+                                $txQueue[] = $data;
+                                $txQueuedBytes += $len;
+                                if (!$targetPaused && $txQueuedBytes >= self::PACED_HIGH_WATER_BYTES) {
+                                    $targetPaused = true;
+                                    $conn->pause();
                                 }
+                                $pumpTx();
                             });
-                            $conn->on('end', static function () use ($stream, &$streamClosed): void {
-                                if (!$streamClosed && !$stream->isLocalClosed()) {
+                            $conn->on('end', static function () use ($stream, &$streamClosed, &$txQueue, &$txTimer, &$txEofPending): void {
+                                if ($streamClosed) {
+                                    return;
+                                }
+                                if ($txQueue !== [] || $txTimer !== null) {
+                                    $txEofPending = true;
+                                } elseif (!$stream->isLocalClosed()) {
                                     $stream->close();
                                 }
                             });
-                            $conn->on('close', $cleanup);
+                            $conn->on('close', function () use ($conn, &$streamClosed, &$txQueue, &$txTimer, &$txEofPending, &$targetClosed, $cleanup): void {
+                                $targetClosed = true;
+                                unset($this->targetConnections[spl_object_id($conn)]);
+                                if ($streamClosed) {
+                                    return;
+                                }
+                                if ($txQueue !== [] || $txTimer !== null) {
+                                    $txEofPending = true;
+                                } else {
+                                    $cleanup();
+                                }
+                            });
                             $conn->on('error', $cleanup);
 
                             try {
@@ -715,11 +925,14 @@ final class MultiplexedTunnelServer
 
                             if ($earlyAppBytes !== '') {
                                 $this->bytesRx += strlen($earlyAppBytes);
-                                $conn->write($earlyAppBytes);
+                                $rxQueue[] = $earlyAppBytes;
                                 $earlyAppBytes = '';
                             }
                             if ($remoteEof) {
-                                $conn->end();
+                                $rxEofPending = true;
+                            }
+                            if ($rxQueue !== [] || $rxEofPending) {
+                                $pumpRx();
                             }
                         },
                         static function (Throwable $_) use (&$streamClosed, $failStream): void {
@@ -735,21 +948,6 @@ final class MultiplexedTunnelServer
                     }
                 },
             );
-        });
-    }
-
-    private function writePaced(ConnectionInterface $target, string $chunk, bool &$streamClosed): void
-    {
-        $delay = $this->limiter->consume(strlen($chunk));
-        if ($delay <= 0.0) {
-            $target->write($chunk);
-
-            return;
-        }
-        $this->loop->addTimer($delay, static function () use ($target, $chunk, &$streamClosed): void {
-            if (!$streamClosed) {
-                $target->write($chunk);
-            }
         });
     }
 }

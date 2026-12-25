@@ -287,10 +287,11 @@ final class Socks5ProxyServer
         }
         $ver = ord($buf[0]);
         $cmd = ord($buf[1]);
+        $rsv = ord($buf[2]);
         $atyp = ord($buf[3]);
 
-        if ($ver !== 0x05) {
-            return ['error' => 'unsupported version', 'reply_code' => 0x01];
+        if ($ver !== 0x05 || $rsv !== 0x00) {
+            return ['error' => 'unsupported version or non-zero rsv', 'reply_code' => 0x01];
         }
         if ($cmd !== 0x01) {
             return ['error' => 'only CONNECT supported', 'reply_code' => 0x07];
@@ -304,9 +305,12 @@ final class Socks5ProxyServer
             if (!is_string($host)) {
                 return ['error' => 'invalid ipv4', 'reply_code' => 0x08];
             }
-            $port = unpack('n', substr($buf, 8, 2))[1];
+            $port = (int) unpack('n', substr($buf, 8, 2))[1];
+            if ($port < 1) {
+                return ['error' => 'invalid port', 'reply_code' => 0x01];
+            }
 
-            return ['host' => $host, 'port' => (int) $port, 'rest' => substr($buf, 10)];
+            return ['host' => $host, 'port' => $port, 'rest' => substr($buf, 10)];
         }
 
         if ($atyp === 0x03) { // Domain
@@ -314,13 +318,22 @@ final class Socks5ProxyServer
                 return null;
             }
             $len = ord($buf[4]);
+            if ($len === 0) {
+                return ['error' => 'empty domain', 'reply_code' => 0x01];
+            }
             if (strlen($buf) < 5 + $len + 2) {
                 return null;
             }
             $host = substr($buf, 5, $len);
-            $port = unpack('n', substr($buf, 5 + $len, 2))[1];
+            if (preg_match('/[\x00-\x20\x7f]/', $host) === 1) {
+                return ['error' => 'invalid domain characters', 'reply_code' => 0x01];
+            }
+            $port = (int) unpack('n', substr($buf, 5 + $len, 2))[1];
+            if ($port < 1) {
+                return ['error' => 'invalid port', 'reply_code' => 0x01];
+            }
 
-            return ['host' => $host, 'port' => (int) $port, 'rest' => substr($buf, 7 + $len)];
+            return ['host' => $host, 'port' => $port, 'rest' => substr($buf, 7 + $len)];
         }
 
         if ($atyp === 0x04) { // IPv6
@@ -331,9 +344,12 @@ final class Socks5ProxyServer
             if (!is_string($host)) {
                 return ['error' => 'invalid ipv6', 'reply_code' => 0x08];
             }
-            $port = unpack('n', substr($buf, 20, 2))[1];
+            $port = (int) unpack('n', substr($buf, 20, 2))[1];
+            if ($port < 1) {
+                return ['error' => 'invalid port', 'reply_code' => 0x01];
+            }
 
-            return ['host' => $host, 'port' => (int) $port, 'rest' => substr($buf, 22)];
+            return ['host' => $host, 'port' => $port, 'rest' => substr($buf, 22)];
         }
 
         return ['error' => 'unsupported address type', 'reply_code' => 0x08];

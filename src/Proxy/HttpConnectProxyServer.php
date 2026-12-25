@@ -169,10 +169,22 @@ final class HttpConnectProxyServer
 
                 return;
             }
+            if ($headerEnd > self::MAX_HEADER_BYTES) {
+                $closed = true;
+                unset($this->clients[$connId]);
+                $conn->end("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n");
+
+                return;
+            }
 
             $headerBlock = substr($buf, 0, $headerEnd);
             $early = substr($buf, $headerEnd + 4);
             $buf = '';
+            if (strlen($early) > self::MAX_EARLY_BYTES) {
+                $cleanup();
+
+                return;
+            }
 
             $parsed = self::parseConnectHeader($headerBlock);
             if ($parsed === null) {
@@ -249,11 +261,17 @@ final class HttpConnectProxyServer
             return null;
         }
         $parts = explode(' ', trim($lines[0]));
-        if (count($parts) < 3 || strtoupper($parts[0]) !== 'CONNECT') {
+        if (count($parts) !== 3 || strtoupper($parts[0]) !== 'CONNECT') {
+            return null;
+        }
+        if ($parts[2] !== 'HTTP/1.1' && $parts[2] !== 'HTTP/1.0') {
             return null;
         }
 
         $authority = trim($parts[1]);
+        if ($authority === '' || preg_match('/[\x00-\x20\x7f]/', $authority) === 1) {
+            return null;
+        }
         if (str_starts_with($authority, '[')) {
             $close = strpos($authority, ']:');
             if ($close === false) {
@@ -263,7 +281,7 @@ final class HttpConnectProxyServer
             $portStr = substr($authority, $close + 2);
         } else {
             $colon = strrpos($authority, ':');
-            if ($colon === false) {
+            if ($colon === false || strpos($authority, ':') !== $colon) {
                 return null;
             }
             $host = substr($authority, 0, $colon);
