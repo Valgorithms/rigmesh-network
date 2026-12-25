@@ -17,7 +17,7 @@ use React\Socket\SocketServer;
 use Throwable;
 use Valgorithms\Rigmesh\Network\Acl\TargetAuthorizer;
 use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
-use Valgorithms\Rigmesh\Network\Dns\SystemDnsResolver;
+use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
 use Valgorithms\Rigmesh\Network\Failover\TlsCertificateGenerator;
 use Valgorithms\Rigmesh\Network\Limiter\TokenBucketLimiter;
 use Valgorithms\Rigmesh\Network\Profile\TrafficProfileConfig;
@@ -62,6 +62,7 @@ final class MultiplexedTunnelServer
     private readonly TokenBucketLimiter $limiter;
     private readonly TrafficProfileConfig $profileConfig;
     private readonly float $handshakeTimeoutSeconds;
+    private readonly float $openStreamTimeoutSeconds;
 
     private ?ServerInterface $tcpServer = null;
     private ?ServerInterface $tlsServer = null;
@@ -99,6 +100,7 @@ final class MultiplexedTunnelServer
         bool $allowTestNonPublicOverride = false,
         ?FrameCodec $codec = null,
         float $handshakeTimeoutSeconds = 5.0,
+        float $openStreamTimeoutSeconds = 10.0,
     ) {
         $this->loop = $loop ?? Loop::get();
         // Always dial literal resolved IPs directly with DNS disabled to eliminate TOCTOU DNS rebinding.
@@ -106,12 +108,13 @@ final class MultiplexedTunnelServer
         $this->codec = $codec ?? new FrameCodec();
         $this->authorizer = new TargetAuthorizer(
             $policy,
-            $dnsResolver ?? new SystemDnsResolver(),
+            $dnsResolver ?? new ReactAsyncDnsResolver($this->loop),
             $allowTestNonPublicOverride,
         );
         $this->limiter = new TokenBucketLimiter($policy->maxProxyBitrateKbps);
         $this->profileConfig = TrafficProfileConfig::forProfile($defaultProfile);
         $this->handshakeTimeoutSeconds = max(0.25, $handshakeTimeoutSeconds);
+        $this->openStreamTimeoutSeconds = max(0.25, $openStreamTimeoutSeconds);
     }
 
     public function setHostEnvironmentState(bool $onBattery, int $batteryPercent = 100, bool $onMeteredNetwork = false): void
@@ -441,6 +444,7 @@ final class MultiplexedTunnelServer
                     }
 
                     $remotePeerId = $established->remotePeerId;
+                    $peerBackpressure = (object) ['queuedBytes' => 0, 'paused' => false];
                     $mux = new StreamMultiplexer(
                         isClient: false,
                         sendBytes: static function (string $muxBytes) use (&$closed, $sendEncrypted): void {
@@ -448,8 +452,8 @@ final class MultiplexedTunnelServer
                                 $sendEncrypted(new Frame(['op' => NetControlFrame::OP_MUX_DATA], $muxBytes));
                             }
                         },
-                        onStream: function (MuxStream $stream) use ($remotePeerId): void {
-                            $this->handleMuxStream($stream, $remotePeerId);
+                        onStream: function (MuxStream $stream) use ($remotePeerId, $conn, $peerBackpressure): void {
+                            $this->handleMuxStream($stream, $remotePeerId, $conn, $peerBackpressure);
                         },
                         maxConcurrentStreams: max(1, $this->policy->maxConcurrentNetStreams),
                     );
@@ -503,8 +507,15 @@ final class MultiplexedTunnelServer
         });
     }
 
-    private function handleMuxStream(MuxStream $stream, string $remotePeerId): void
-    {
+    /**
+     * @param object{queuedBytes: int, paused: bool} $peerBackpressure
+     */
+    private function handleMuxStream(
+        MuxStream $stream,
+        string $remotePeerId,
+        ConnectionInterface $peerConn,
+        object $peerBackpressure,
+    ): void {
         $this->activeStreams++;
         $streamClosed = false;
         $opening = false;
@@ -519,9 +530,12 @@ final class MultiplexedTunnelServer
         // or sends EOF before buffered chunks finish draining.
         /** @var list<string> $rxQueue */
         $rxQueue = [];
+        $rxQueuedBytes = 0;
         /** @var TimerInterface|null $rxTimer */
         $rxTimer = null;
         $rxEofPending = false;
+        /** @var TimerInterface|null $openTimer */
+        $openTimer = null;
 
         /** @var list<string> $txQueue */
         $txQueue = [];
@@ -532,11 +546,50 @@ final class MultiplexedTunnelServer
         $targetClosed = false;
         $targetPaused = false;
 
-        $cleanup = function () use (&$streamClosed, $stream, &$target, &$rxTimer, &$txTimer, &$rxQueue, &$txQueue, &$txQueuedBytes): void {
+        $releaseRxBytes = static function (int $bytes) use (&$rxQueuedBytes, $peerConn, $peerBackpressure): void {
+            if ($bytes <= 0) {
+                return;
+            }
+            $rxQueuedBytes = max(0, $rxQueuedBytes - $bytes);
+            $peerBackpressure->queuedBytes = max(0, $peerBackpressure->queuedBytes - $bytes);
+            if ($peerBackpressure->paused && $peerBackpressure->queuedBytes <= self::PACED_LOW_WATER_BYTES) {
+                $peerBackpressure->paused = false;
+                $peerConn->resume();
+            }
+        };
+
+        $enqueueRx = static function (string $chunk) use (&$rxQueue, &$rxQueuedBytes, $peerConn, $peerBackpressure): void {
+            $len = strlen($chunk);
+            $rxQueue[] = $chunk;
+            $rxQueuedBytes += $len;
+            $peerBackpressure->queuedBytes += $len;
+            if (!$peerBackpressure->paused && $peerBackpressure->queuedBytes >= self::PACED_HIGH_WATER_BYTES) {
+                $peerBackpressure->paused = true;
+                $peerConn->pause();
+            }
+        };
+
+        $cleanup = function () use (
+            &$streamClosed,
+            $stream,
+            &$target,
+            &$openTimer,
+            &$rxTimer,
+            &$txTimer,
+            &$rxQueue,
+            &$rxQueuedBytes,
+            &$txQueue,
+            &$txQueuedBytes,
+            $releaseRxBytes,
+        ): void {
             if ($streamClosed) {
                 return;
             }
             $streamClosed = true;
+            if ($openTimer !== null) {
+                $this->loop->cancelTimer($openTimer);
+                $openTimer = null;
+            }
             if ($rxTimer !== null) {
                 $this->loop->cancelTimer($rxTimer);
                 $rxTimer = null;
@@ -544,6 +597,9 @@ final class MultiplexedTunnelServer
             if ($txTimer !== null) {
                 $this->loop->cancelTimer($txTimer);
                 $txTimer = null;
+            }
+            if ($rxQueuedBytes > 0) {
+                $releaseRxBytes($rxQueuedBytes);
             }
             $rxQueue = [];
             $txQueue = [];
@@ -560,7 +616,7 @@ final class MultiplexedTunnelServer
         };
 
         $pumpRx = null;
-        $pumpRx = function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, &$rxEofPending, &$pumpRx): void {
+        $pumpRx = function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, &$rxEofPending, $releaseRxBytes, &$pumpRx): void {
             if ($streamClosed || $rxTimer !== null || $target === null) {
                 return;
             }
@@ -568,12 +624,13 @@ final class MultiplexedTunnelServer
                 $chunk = $rxQueue[0];
                 $delay = $this->limiter->consume(strlen($chunk));
                 if ($delay > 0.0) {
-                    $rxTimer = $this->loop->addTimer($delay, static function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, &$pumpRx): void {
+                    $rxTimer = $this->loop->addTimer($delay, static function () use (&$streamClosed, &$target, &$rxQueue, &$rxTimer, $releaseRxBytes, &$pumpRx): void {
                         $rxTimer = null;
                         if ($streamClosed || $target === null || $rxQueue === []) {
                             return;
                         }
                         $head = array_shift($rxQueue);
+                        $releaseRxBytes(strlen($head));
                         $target->write($head);
                         $pumpRx();
                     });
@@ -581,6 +638,7 @@ final class MultiplexedTunnelServer
                     return;
                 }
                 array_shift($rxQueue);
+                $releaseRxBytes(strlen($chunk));
                 $target->write($chunk);
             }
             if ($rxEofPending) {
@@ -668,6 +726,13 @@ final class MultiplexedTunnelServer
             $cleanup();
         };
 
+        $openTimer = $this->loop->addTimer($this->openStreamTimeoutSeconds, static function () use (&$opening, &$ready, &$openTimer, $failStream): void {
+            $openTimer = null;
+            if (!$opening && !$ready) {
+                $failStream('open_timeout', 'Timed out waiting for net.open control frame.');
+            }
+        });
+
         $stream->onReset($cleanup);
         $stream->onClose(static function () use (&$remoteEof, &$ready, &$target, &$rxQueue, &$rxTimer, &$rxEofPending): void {
             $remoteEof = true;
@@ -688,6 +753,7 @@ final class MultiplexedTunnelServer
             &$ready,
             &$remoteEof,
             &$openBuffer,
+            &$openTimer,
             &$earlyAppBytes,
             &$target,
             &$rxQueue,
@@ -698,6 +764,7 @@ final class MultiplexedTunnelServer
             &$txEofPending,
             &$targetClosed,
             &$targetPaused,
+            $enqueueRx,
             $pumpRx,
             $pumpTx,
             $cleanup,
@@ -714,7 +781,7 @@ final class MultiplexedTunnelServer
 
             if ($ready && $target !== null) {
                 $this->bytesRx += strlen($chunk);
-                $rxQueue[] = $chunk;
+                $enqueueRx($chunk);
                 $pumpRx();
 
                 return;
@@ -733,25 +800,34 @@ final class MultiplexedTunnelServer
 
             $openBuffer .= $chunk;
             try {
-                $frames = $this->codec->drain($openBuffer);
+                $openFrame = NetControlFrame::drainOne($openBuffer, $this->codec);
             } catch (Throwable) {
                 $failStream('policy_denied', 'Malformed net.open control frame.');
 
                 return;
             }
-            if ($frames === []) {
+            if ($openFrame === null) {
                 return;
             }
 
-            $openFrame = $frames[0];
+            if ($openTimer !== null) {
+                $this->loop->cancelTimer($openTimer);
+                $openTimer = null;
+            }
+
             if (($openFrame->header['op'] ?? '') !== NetControlFrame::OP_OPEN) {
                 $failStream('policy_denied', 'Expected net.open control frame.');
 
                 return;
             }
 
-            // Any bytes trailing the first control frame in $openBuffer are early application data.
+            // Any bytes trailing the single leading control frame in $openBuffer are early application data.
             if ($openBuffer !== '') {
+                if (strlen($earlyAppBytes) + strlen($openBuffer) > 262_144) {
+                    $failStream('limit_reached', 'Early stream buffer exceeded.');
+
+                    return;
+                }
                 $earlyAppBytes .= $openBuffer;
                 $openBuffer = '';
             }
@@ -815,6 +891,7 @@ final class MultiplexedTunnelServer
                     &$txEofPending,
                     &$targetClosed,
                     &$targetPaused,
+                    $enqueueRx,
                     $pumpRx,
                     $pumpTx,
                     $cleanup,
@@ -851,6 +928,7 @@ final class MultiplexedTunnelServer
                             &$txEofPending,
                             &$targetClosed,
                             &$targetPaused,
+                            $enqueueRx,
                             $pumpRx,
                             $pumpTx,
                             $cleanup,
@@ -925,7 +1003,7 @@ final class MultiplexedTunnelServer
 
                             if ($earlyAppBytes !== '') {
                                 $this->bytesRx += strlen($earlyAppBytes);
-                                $rxQueue[] = $earlyAppBytes;
+                                $enqueueRx($earlyAppBytes);
                                 $earlyAppBytes = '';
                             }
                             if ($remoteEof) {

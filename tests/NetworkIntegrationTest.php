@@ -11,16 +11,22 @@ use React\Socket\ConnectionInterface;
 use React\Socket\Connector;
 use React\Socket\ConnectorInterface;
 use React\Socket\SocketServer;
+use Throwable;
 use Valgorithms\Rigmesh\Network\Dns\StaticDnsResolver;
 use Valgorithms\Rigmesh\Network\Failover\PathCandidate;
 use Valgorithms\Rigmesh\Network\NetworkClient;
 use Valgorithms\Rigmesh\Network\NetworkServer;
+use Valgorithms\Rigmesh\Network\Protocol\NetControlFrame;
+use Valgorithms\Rigmesh\Network\Tunnel\MultiplexedTunnelClient;
 use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
 use Valgorithms\Rigmesh\Protocol\Enum\ProxyProtocol;
 use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SessionHandshake;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
 
@@ -421,5 +427,359 @@ final class NetworkIntegrationTest extends TestCase
         $client->closeAll();
         $server->close();
         $source->close();
+    }
+
+    public function testBannerFirstProtocolImmediateEofLocalHalfCloseAndDrainOneSafety(): void
+    {
+        $codec = new FrameCodec();
+        // NetControlFrame::drainOne() leaves raw non-RM01 AND RM01-prefixed trailing bytes untouched.
+        $banner = "SSH-2.0-OpenSSH_9.6\r\nEXTRA-BANNER-BYTES";
+        $buf = $codec->encode(NetControlFrame::ready('ssh-route')) . $banner;
+        $frame = NetControlFrame::drainOne($buf, $codec);
+        self::assertNotNull($frame);
+        self::assertSame(NetControlFrame::OP_READY, $frame->header['op']);
+        self::assertSame($banner, $buf);
+
+        $rm01Trailing = "RM01\x00\x00\x00\x05\x00\x00\x00\x00not-a-control-frame";
+        $buf2 = $codec->encode(NetControlFrame::ready()) . $rm01Trailing;
+        $frame2 = NetControlFrame::drainOne($buf2, $codec);
+        self::assertNotNull($frame2);
+        self::assertSame($rm01Trailing, $buf2);
+
+        $loop = new StreamSelectLoop();
+        // 1. Banner-first service that immediately sends a >12 byte banner and closes (EOF) upon accept.
+        $bannerServer = new SocketServer('127.0.0.1:0', [], $loop);
+        $bannerPort = (int) parse_url((string) $bannerServer->getAddress(), PHP_URL_PORT);
+        $bannerServer->on('connection', static function (ConnectionInterface $conn) use ($banner): void {
+            $conn->end($banner);
+        });
+
+        // 2. HTTP-like service that responds as soon as it sees the full \r\n\r\n header terminator and closes.
+        $pipelinedServer = new SocketServer('127.0.0.1:0', [], $loop);
+        $pipelinedPort = (int) parse_url((string) $pipelinedServer->getAddress(), PHP_URL_PORT);
+        $pipelinedServer->on('connection', static function (ConnectionInterface $conn): void {
+            $req = '';
+            $conn->on('data', static function (string $d) use (&$req, $conn): void {
+                $req .= $d;
+                if (str_contains($req, "\r\n\r\n")) {
+                    $conn->end('PIPELINED:' . $req);
+                }
+            });
+        });
+
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'laptop', [CapabilityScope::NetTunnelLoopback]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'host', [CapabilityScope::NetObserve]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::NetTunnelLoopback],
+            allowedTunnelPorts: [$bannerPort, $pipelinedPort],
+        );
+        $server = new NetworkServer($serverId, $serverTrust, $policy, $loop);
+        $addr = $server->listen('127.0.0.1:0');
+
+        $client = new NetworkClient($clientId, $clientTrust, $loop);
+        $client->registerPeer($serverId->peerId, [new PathCandidate(NetworkPathKind::DirectLanTcp, $addr)]);
+
+        $bannerFwd = $client->openPortForward($serverId->peerId, 0, NetworkRouteKind::Loopback, '127.0.0.1', $bannerPort);
+        $pipelinedFwd = $client->openPortForward($serverId->peerId, 0, NetworkRouteKind::Loopback, '127.0.0.1', $pipelinedPort);
+
+        $connector = new Connector(['dns' => false, 'timeout' => 3.0], $loop);
+
+        $gotBanner = '';
+        $bannerClosed = false;
+        $t1 = $loop->addTimer(4.0, static fn () => $loop->stop());
+        $connector->connect('127.0.0.1:' . $bannerFwd->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$gotBanner, &$bannerClosed, $loop): void {
+                $conn->on('data', static function (string $c) use (&$gotBanner): void {
+                    $gotBanner .= $c;
+                });
+                $conn->on('close', static function () use (&$bannerClosed, $loop): void {
+                    $bannerClosed = true;
+                    $loop->stop();
+                });
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t1);
+        self::assertTrue($bannerClosed, 'Banner-first immediate-EOF stream must close cleanly.');
+        self::assertSame($banner, $gotBanner);
+
+        // Send early request immediately on TCP connect (before net.ready arrives) and verify clean delivery + EOF.
+        $gotPipelined = '';
+        $pipelinedClosed = false;
+        $t2 = $loop->addTimer(4.0, static fn () => $loop->stop());
+        $connector->connect('127.0.0.1:' . $pipelinedFwd->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$gotPipelined, &$pipelinedClosed, $loop): void {
+                $conn->on('data', static function (string $c) use (&$gotPipelined): void {
+                    $gotPipelined .= $c;
+                });
+                $conn->on('close', static function () use (&$pipelinedClosed, $loop): void {
+                    $pipelinedClosed = true;
+                    $loop->stop();
+                });
+                $conn->write("GET / HTTP/1.1\r\nHost: local\r\n\r\n");
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t2);
+        self::assertTrue($pipelinedClosed, 'Pipelined early-bytes stream must receive response and close cleanly.');
+        self::assertSame("PIPELINED:GET / HTTP/1.1\r\nHost: local\r\n\r\n", $gotPipelined);
+
+        $client->closeAll();
+        $server->close();
+        $bannerServer->close();
+        $pipelinedServer->close();
+    }
+
+    public function testTunnelClientHandshakeTimeoutOpenTimeoutAndMissedKeepaliveTeardown(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'laptop', [CapabilityScope::NetTunnelLoopback]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'host', [CapabilityScope::NetObserve]);
+
+        // 1. Silent TCP peer causes handshake timeout.
+        $silentServer = new SocketServer('127.0.0.1:0', [], $loop);
+        $silentAddr = (string) $silentServer->getAddress();
+
+        $hsTimeoutClient = new MultiplexedTunnelClient(
+            identity: $clientId,
+            trustStore: $clientTrust,
+            candidates: [new PathCandidate(NetworkPathKind::DirectLanTcp, $silentAddr)],
+            loop: $loop,
+            handshakeTimeoutSeconds: 0.12,
+        );
+        $hsErr = null;
+        $t1 = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $hsTimeoutClient->connect()->then(
+            null,
+            static function (Throwable $e) use (&$hsErr, $loop): void {
+                $hsErr = $e->getMessage();
+                $loop->stop();
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t1);
+        self::assertNotNull($hsErr);
+        self::assertStringContainsString('timed out', strtolower($hsErr));
+        $hsTimeoutClient->close();
+        $silentServer->close();
+
+        // 2. Peer that completes AEAD handshake, then blackholes all frames -> tests openRouteStream timeout & missed-keepalive teardown.
+        $codec = new FrameCodec();
+        $blackholeServer = new SocketServer('127.0.0.1:0', [], $loop);
+        $blackholeAddr = (string) $blackholeServer->getAddress();
+        $blackholeServer->on('connection', static function (ConnectionInterface $conn) use ($serverId, $serverTrust, $codec): void {
+            $buf = '';
+            $hs = new SessionHandshake($serverId, $serverTrust, isServer: true);
+            $authed = false;
+            $conn->on('data', static function (string $chunk) use ($conn, &$buf, $hs, &$authed, $codec): void {
+                if ($authed) {
+                    return; // Blackhole all post-handshake keepalives and mux opens.
+                }
+                $buf .= $chunk;
+                $frames = $codec->drain($buf);
+                if ($frames !== []) {
+                    $hs->complete($frames[0]->header);
+                    $authed = true;
+                    $conn->write($codec->encode(new Frame(['op' => 'handshake_hello', ...$hs->createHello()])));
+                }
+            });
+        });
+
+        $client = new MultiplexedTunnelClient(
+            identity: $clientId,
+            trustStore: $clientTrust,
+            candidates: [new PathCandidate(NetworkPathKind::DirectLanTcp, $blackholeAddr)],
+            loop: $loop,
+            handshakeTimeoutSeconds: 1.0,
+            openStreamTimeoutSeconds: 0.12,
+            maxMissedKeepalives: 2,
+            keepaliveIntervalSeconds: 0.06,
+        );
+
+        // openRouteStream times out cleanly.
+        $openErr = null;
+        $t2 = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $client->openRouteStream(NetworkRouteKind::Loopback, '127.0.0.1', 8080)->then(
+            null,
+            static function (Throwable $e) use (&$openErr, $loop): void {
+                $openErr = $e->getMessage();
+                $loop->stop();
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t2);
+        self::assertNotNull($openErr);
+        self::assertStringContainsString('timed out', strtolower($openErr));
+
+        // Waiting for missed keepalives tears down the dead link and clears activePathKind/rekeyEpoch.
+        $t3 = $loop->addTimer(0.35, static fn () => $loop->stop());
+        $loop->run();
+        $loop->cancelTimer($t3);
+        self::assertFalse($client->isReady(), 'Blackholed session must be torn down after maxMissedKeepalives.');
+        self::assertNull($client->activePathKind());
+        self::assertSame(0, $client->rekeyEpoch());
+
+        $client->close();
+        $blackholeServer->close();
+    }
+
+    public function testFragmentedSocks5AndHttpConnectHandshakesAndMalformedRejections(): void
+    {
+        $loop = new StreamSelectLoop();
+        $mockServer = new SocketServer('127.0.0.1:0', [], $loop);
+        $mockPort = (int) parse_url((string) $mockServer->getAddress(), PHP_URL_PORT);
+        $mockServer->on('connection', static function (ConnectionInterface $conn): void {
+            $conn->on('data', static function (string $d) use ($conn): void {
+                $conn->write('FRAG:' . $d);
+            });
+        });
+
+        $real = new Connector(['dns' => false, 'timeout' => 3.0], $loop);
+        $dialer = new class($real, $mockPort) implements ConnectorInterface {
+            public function __construct(
+                private readonly Connector $inner,
+                private readonly int $port,
+            ) {
+            }
+
+            public function connect($uri): PromiseInterface
+            {
+                return $this->inner->connect('tcp://127.0.0.1:' . $this->port);
+            }
+        };
+
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $sTrust = new TrustStore();
+        $sTrust->trust($clientId->publicKey, 'laptop', [CapabilityScope::NetInternetProxy]);
+        $cTrust = new TrustStore();
+        $cTrust->trust($serverId->publicKey, 'exit', [CapabilityScope::NetObserve]);
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::NetInternetProxy],
+            allowInternetProxy: true,
+            allowedProxyPorts: [443],
+        );
+        $dns = new StaticDnsResolver(['frag.example' => ['93.184.216.34']]);
+        $exit = new NetworkServer($serverId, $sTrust, $policy, $loop, $dialer, $dns);
+        $addr = $exit->listen('127.0.0.1:0');
+
+        $client = new NetworkClient($clientId, $cTrust, $loop);
+        $client->registerPeer($serverId->peerId, [new PathCandidate(NetworkPathKind::DirectLanTcp, $addr)]);
+        $socks = $client->startProxy(ProxyProtocol::Socks5);
+        $http = $client->startProxy(ProxyProtocol::HttpConnect);
+
+        // 1. Byte-by-byte fragmented SOCKS5 handshake succeeds.
+        $socksOut = '';
+        $t1 = $loop->addTimer(4.0, static fn () => $loop->stop());
+        $real->connect('127.0.0.1:' . $socks->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$socksOut, $loop): void {
+                $stage = 0;
+                $conn->on('data', static function (string $chunk) use ($conn, &$stage, &$socksOut, $loop): void {
+                    if ($stage === 0 && $chunk === "\x05\x00") {
+                        $stage = 1;
+                        $host = 'frag.example';
+                        $req = "\x05\x01\x00\x03" . chr(strlen($host)) . $host . pack('n', 443);
+                        for ($i = 0; $i < strlen($req); $i++) {
+                            $byte = $req[$i];
+                            $loop->addTimer(0.005 * ($i + 1), static fn () => $conn->write($byte));
+                        }
+
+                        return;
+                    }
+                    if ($stage === 1 && strlen($chunk) >= 10 && ord($chunk[1]) === 0x00) {
+                        $stage = 2;
+                        $conn->write('ok-s5');
+
+                        return;
+                    }
+                    if ($stage === 2) {
+                        $socksOut .= $chunk;
+                        if ($socksOut === 'FRAG:ok-s5') {
+                            $conn->close();
+                            $loop->stop();
+                        }
+                    }
+                });
+                $conn->write("\x05");
+                $loop->addTimer(0.01, static fn () => $conn->write("\x01"));
+                $loop->addTimer(0.02, static fn () => $conn->write("\x00"));
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t1);
+        self::assertSame('FRAG:ok-s5', $socksOut);
+
+        // 2. Malformed SOCKS5 non-zero RSV byte is rejected with 0x01.
+        $badRsvCode = null;
+        $t2 = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $real->connect('127.0.0.1:' . $socks->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$badRsvCode, $loop): void {
+                $stage = 0;
+                $conn->on('data', static function (string $chunk) use ($conn, &$stage, &$badRsvCode, $loop): void {
+                    if ($stage === 0 && $chunk === "\x05\x00") {
+                        $stage = 1;
+                        $conn->write("\x05\x01\x99\x01\x5d\xb8\xd8\x22\x01\xbb"); // RSV=0x99 invalid
+
+                        return;
+                    }
+                    if ($stage === 1 && strlen($chunk) >= 2) {
+                        $badRsvCode = ord($chunk[1]);
+                        $conn->close();
+                        $loop->stop();
+                    }
+                });
+                $conn->write("\x05\x01\x00");
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t2);
+        self::assertSame(0x01, $badRsvCode);
+
+        // 3. Lowercase HTTP connect method is rejected with 405, and oversize headers return 431.
+        $badMethodResp = '';
+        $t3 = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $real->connect('127.0.0.1:' . $http->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$badMethodResp, $loop): void {
+                $conn->on('data', static function (string $c) use (&$badMethodResp): void {
+                    $badMethodResp .= $c;
+                });
+                $conn->on('close', static fn () => $loop->stop());
+                $conn->write("connect frag.example:443 HTTP/1.1\r\n\r\n");
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t3);
+        self::assertStringContainsString('405 Method Not Allowed', $badMethodResp);
+
+        $oversizeResp = '';
+        $t4 = $loop->addTimer(3.0, static fn () => $loop->stop());
+        $real->connect('127.0.0.1:' . $http->localPort)->then(
+            static function (ConnectionInterface $conn) use (&$oversizeResp, $loop): void {
+                $conn->on('data', static function (string $c) use (&$oversizeResp): void {
+                    $oversizeResp .= $c;
+                });
+                $conn->on('close', static fn () => $loop->stop());
+                $conn->write("CONNECT frag.example:443 HTTP/1.1\r\nX-Pad: " . str_repeat('A', 20_000) . "\r\n\r\n");
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($t4);
+        self::assertStringContainsString('431 Request Header Fields Too Large', $oversizeResp);
+
+        $client->closeAll();
+        $exit->close();
+        $mockServer->close();
     }
 }

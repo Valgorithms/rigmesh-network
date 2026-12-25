@@ -39,6 +39,10 @@ final class IpRangeAndAuthorizerTest extends TestCase
             '2001:10::1',
             '2001:20::1',
             'fec0::1',
+            '2001::1',
+            '2002:7f00:0001::1',
+            '2002:a9fe:a9fe::1',
+            '3fff::1',
             'fc00::1',
             'fd12:3456:789a::1',
             'fe80::1',
@@ -73,6 +77,11 @@ final class IpRangeAndAuthorizerTest extends TestCase
         self::assertTrue($single->matches('::ffff:192.168.1.50', 9100));
         self::assertFalse($single->matches('192.168.1.50', 9101));
         self::assertFalse($single->matches('192.168.1.51', 9100));
+
+        // IPv4-mapped IPv6 CIDR prefixes (/96..128) match canonical IPv4 and mapped IPv6 without throwing.
+        self::assertTrue(IpRangeMatcher::matchesCidr('192.168.1.50', '::ffff:192.168.1.0/120'));
+        self::assertTrue(IpRangeMatcher::matchesCidr('::ffff:192.168.1.50', '::ffff:192.168.1.0/120'));
+        self::assertFalse(IpRangeMatcher::matchesCidr('192.168.2.50', '::ffff:192.168.1.0/120'));
 
         $cidr = LanTargetRule::parse('10.20.0.0/16:80,443,8000-8010');
         self::assertTrue($cidr->matches('10.20.99.4', 443));

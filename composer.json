@@ -21,6 +21,7 @@
         "php": "^8.6",
         "ext-openssl": "*",
         "ext-sodium": "*",
+        "react/dns": "^1.13",
         "react/event-loop": "^1.5",
         "react/promise": "^3.2",
         "react/socket": "^1.16",

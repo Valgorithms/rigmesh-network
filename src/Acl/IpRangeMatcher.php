@@ -43,9 +43,12 @@ final class IpRangeMatcher
         '64:ff9b::/96',     // NAT64 well-known prefix
         '64:ff9b:1::/48',   // NAT64 local-use
         '100::/64',         // Discard-only
+        '2001::/32',        // RFC 4380 Teredo tunneling
         '2001:10::/28',     // RFC 4843 ORCHID
         '2001:20::/28',     // RFC 7343 ORCHIDv2
         '2001:db8::/32',    // Documentation
+        '2002::/16',        // RFC 3056 / RFC 7526 6to4 (can embed private IPv4)
+        '3fff::/20',        // RFC 9637 documentation
         'fc00::/7',         // Unique local address (ULA)
         'fe80::/10',        // Link-local
         'fec0::/10',        // Deprecated site-local
@@ -174,11 +177,21 @@ final class IpRangeMatcher
             throw new InvalidArgumentException("Invalid CIDR prefix length: {$cidr}");
         }
         $prefix = (int) $prefixStr;
-        $netNorm = self::normalizeIp($netStr);
-        if ($netNorm === null) {
-            throw new InvalidArgumentException("Invalid CIDR network address: {$cidr}");
+        $rawNet = trim($netStr);
+        if (str_starts_with($rawNet, '[') && str_ends_with($rawNet, ']')) {
+            $rawNet = substr($rawNet, 1, -1);
+            if (!str_contains($rawNet, ':')) {
+                throw new InvalidArgumentException("Invalid CIDR network address: {$cidr}");
+            }
         }
-        $netBin = @inet_pton($netNorm);
+        $zonePos = strpos($rawNet, '%');
+        if ($zonePos !== false) {
+            if (!str_contains($rawNet, ':')) {
+                throw new InvalidArgumentException("Invalid CIDR network address: {$cidr}");
+            }
+            $rawNet = substr($rawNet, 0, $zonePos);
+        }
+        $netBin = @inet_pton($rawNet);
         if ($netBin === false) {
             throw new InvalidArgumentException("Invalid CIDR network address: {$cidr}");
         }
@@ -187,6 +200,17 @@ final class IpRangeMatcher
         if ($prefix < 0 || $prefix > $maxBits) {
             throw new InvalidArgumentException("CIDR prefix out of range: {$cidr}");
         }
+
+        // Unwrap IPv4-mapped IPv6 CIDRs (::ffff:a.b.c.d/96..128) to IPv4 so they match normalized IPv4 addresses.
+        if (
+            strlen($netBin) === 16
+            && $prefix >= 96
+            && str_starts_with($netBin, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff")
+        ) {
+            $netBin = substr($netBin, 12, 4);
+            $prefix -= 96;
+        }
+
         if (strlen($ipBin) !== strlen($netBin)) {
             return false;
         }

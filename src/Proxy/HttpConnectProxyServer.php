@@ -98,6 +98,7 @@ final class HttpConnectProxyServer
         $state = 'headers'; // headers -> opening -> streaming
         $buf = '';
         $early = '';
+        $localEof = false;
         $closed = false;
         /** @var MuxStream|null $muxStream */
         $muxStream = null;
@@ -117,7 +118,8 @@ final class HttpConnectProxyServer
 
         $conn->on('close', $cleanup);
         $conn->on('error', $cleanup);
-        $conn->on('end', static function () use (&$muxStream): void {
+        $conn->on('end', static function () use (&$localEof, &$muxStream): void {
+            $localEof = true;
             if ($muxStream !== null && !$muxStream->isLocalClosed()) {
                 $muxStream->close();
             }
@@ -129,6 +131,7 @@ final class HttpConnectProxyServer
             &$state,
             &$buf,
             &$early,
+            &$localEof,
             &$closed,
             &$muxStream,
             $cleanup,
@@ -197,7 +200,7 @@ final class HttpConnectProxyServer
 
             $state = 'opening';
             ($this->openStream)(NetworkRouteKind::InternetProxy, $parsed['host'], $parsed['port'])->then(
-                static function (array $opened) use ($conn, &$state, &$early, &$closed, &$muxStream, $cleanup): void {
+                static function (array $opened) use ($conn, &$state, &$early, &$localEof, &$closed, &$muxStream, $cleanup): void {
                     if ($closed) {
                         $opened['stream']->close();
 
@@ -225,6 +228,11 @@ final class HttpConnectProxyServer
                     if (($opened['trailing_bytes'] ?? '') !== '') {
                         $conn->write($opened['trailing_bytes']);
                     }
+                    if ($stream->isReset()) {
+                        $cleanup();
+
+                        return;
+                    }
                     if ($early !== '') {
                         try {
                             $stream->write($early);
@@ -234,6 +242,12 @@ final class HttpConnectProxyServer
                             return;
                         }
                         $early = '';
+                    }
+                    if ($localEof && !$stream->isLocalClosed()) {
+                        $stream->close();
+                    }
+                    if ($stream->isRemoteClosed() && !$closed) {
+                        $conn->end();
                     }
                 },
                 function (Throwable $e) use ($conn, $connId, &$closed): void {
@@ -260,8 +274,8 @@ final class HttpConnectProxyServer
         if (!is_array($lines) || !isset($lines[0])) {
             return null;
         }
-        $parts = explode(' ', trim($lines[0]));
-        if (count($parts) !== 3 || strtoupper($parts[0]) !== 'CONNECT') {
+        $parts = explode(' ', $lines[0]);
+        if (count($parts) !== 3 || $parts[0] !== 'CONNECT') {
             return null;
         }
         if ($parts[2] !== 'HTTP/1.1' && $parts[2] !== 'HTTP/1.0') {
