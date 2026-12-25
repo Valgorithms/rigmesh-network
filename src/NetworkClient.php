@@ -18,6 +18,8 @@ use Valgorithms\Rigmesh\Network\Failover\PathConnector;
 use Valgorithms\Rigmesh\Network\Proxy\HttpConnectProxyServer;
 use Valgorithms\Rigmesh\Network\Proxy\Socks5ProxyServer;
 use Valgorithms\Rigmesh\Network\Tunnel\MultiplexedTunnelClient;
+use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
+use Valgorithms\Rigmesh\Network\Vpn\VpnPacketCodec;
 use Valgorithms\Rigmesh\Protocol\Dto\NetworkTunnelDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\CipherSuite;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
@@ -297,6 +299,110 @@ final class NetworkClient
         ];
 
         return $this->descriptorFor($id);
+    }
+
+    /**
+     * Establish a Phase 2 L3 VPN exit tunnel bridging a local TunAdapterInterface to a remote peer.
+     *
+     * @return PromiseInterface<NetworkTunnelDescriptor>
+     */
+    public function startVpnTunnel(
+        TunAdapterInterface $localTun,
+        ?string $pinnedPeerId = null,
+        TrafficProfile $profile = TrafficProfile::Auto,
+    ): PromiseInterface {
+        $openPromise = ($pinnedPeerId !== null && $pinnedPeerId !== '')
+            ? $this->openStreamOnPeer($pinnedPeerId, NetworkRouteKind::VpnExit, '', 0, null, $profile)
+            : $this->openStreamWithFailover(NetworkRouteKind::VpnExit, '', 0, $profile);
+
+        return $openPromise->then(function (array $opened) use ($localTun, $pinnedPeerId, $profile): NetworkTunnelDescriptor {
+            /** @var MuxStream $stream */
+            $stream = $opened['stream'];
+            $mtu = $localTun->mtu();
+            $recvBuf = (string) ($opened['trailing_bytes'] ?? '');
+            $closed = false;
+            $active = 1;
+            $id = 'net-vpn-' . bin2hex(random_bytes(5));
+            $targetPeer = $pinnedPeerId ?? ($this->exitPool->activePeerId() ?? 'auto-pool');
+
+            $deliverDownlink = static function (string $bytes) use (&$recvBuf, $localTun, $mtu, $stream, &$closed): void {
+                if ($closed || $bytes === '') {
+                    return;
+                }
+                $recvBuf .= $bytes;
+                try {
+                    $packets = VpnPacketCodec::drain($recvBuf, $mtu);
+                } catch (Throwable) {
+                    $closed = true;
+                    $stream->reset();
+
+                    return;
+                }
+                foreach ($packets as $pkt) {
+                    try {
+                        $localTun->writePacket($pkt);
+                    } catch (Throwable) {
+                        $closed = true;
+                        $stream->reset();
+
+                        return;
+                    }
+                }
+            };
+
+            $localTun->onPacket(static function (string $rawIpPacket) use ($stream, $mtu, &$closed): void {
+                if ($closed || $stream->isLocalClosed() || $stream->isReset()) {
+                    return;
+                }
+                if (strlen($rawIpPacket) < 1 || strlen($rawIpPacket) > $mtu) {
+                    return;
+                }
+                try {
+                    $stream->write(VpnPacketCodec::encode($rawIpPacket, $mtu));
+                } catch (Throwable) {
+                    $closed = true;
+                }
+            });
+
+            $stream->onData($deliverDownlink);
+            $stream->onClose(static function () use (&$closed, &$active): void {
+                $closed = true;
+                $active = 0;
+            });
+            $stream->onReset(static function () use (&$closed, &$active): void {
+                $closed = true;
+                $active = 0;
+            });
+
+            if ($recvBuf !== '') {
+                $initial = $recvBuf;
+                $recvBuf = '';
+                $deliverDownlink($initial);
+            }
+
+            $this->listeners[$id] = [
+                'id' => $id,
+                'kind' => NetworkRouteKind::VpnExit,
+                'proxy_protocol' => null,
+                'local_port' => 0,
+                'peer_id' => $targetPeer,
+                'route_id' => null,
+                'profile' => $profile,
+                'created_unix' => time(),
+                'closer' => static function () use (&$closed, &$active, $stream): void {
+                    $closed = true;
+                    $active = 0;
+                    if (!$stream->isClosed()) {
+                        $stream->close();
+                    }
+                },
+                'active_count' => static function () use (&$active): int {
+                    return $active;
+                },
+            ];
+
+            return $this->descriptorFor($id);
+        });
     }
 
     public function closeListener(string $tunnelId): bool

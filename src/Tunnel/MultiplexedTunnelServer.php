@@ -15,13 +15,18 @@ use React\Socket\SecureServer;
 use React\Socket\ServerInterface;
 use React\Socket\SocketServer;
 use Throwable;
+use Valgorithms\Rigmesh\Network\Acl\LanTargetRule;
 use Valgorithms\Rigmesh\Network\Acl\TargetAuthorizer;
 use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
 use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
 use Valgorithms\Rigmesh\Network\Failover\TlsCertificateGenerator;
 use Valgorithms\Rigmesh\Network\Limiter\TokenBucketLimiter;
+use Valgorithms\Rigmesh\Network\Peripheral\PeripheralRoutePreset;
 use Valgorithms\Rigmesh\Network\Profile\TrafficProfileConfig;
 use Valgorithms\Rigmesh\Network\Protocol\NetControlFrame;
+use Valgorithms\Rigmesh\Network\Vpn\IpPacketInspector;
+use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
+use Valgorithms\Rigmesh\Network\Vpn\VpnPacketCodec;
 use Valgorithms\Rigmesh\Protocol\Dto\NetworkExitDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\NetworkRouteDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\CipherSuite;
@@ -86,6 +91,14 @@ final class MultiplexedTunnelServer
     private bool $onBattery = false;
     private int $batteryPercent = 100;
     private bool $onMeteredNetwork = false;
+    private ?TunAdapterInterface $tunAdapter = null;
+    /** @var list<LanTargetRule> */
+    private array $lanRules = [];
+    /** @var array<int, callable(string): void> */
+    private array $vpnStreamSinks = [];
+    private bool $tunListenerBound = false;
+    private int $vpnDroppedPackets = 0;
+    private readonly bool $allowTestNonPublicOverride;
 
     public function __construct(
         private readonly DeviceIdentity $identity,
@@ -103,6 +116,12 @@ final class MultiplexedTunnelServer
         float $openStreamTimeoutSeconds = 10.0,
     ) {
         $this->loop = $loop ?? Loop::get();
+        $this->allowTestNonPublicOverride = $allowTestNonPublicOverride;
+        $rules = [];
+        foreach ($policy->allowedLanTargets as $spec) {
+            $rules[] = LanTargetRule::parse($spec);
+        }
+        $this->lanRules = $rules;
         // Always dial literal resolved IPs directly with DNS disabled to eliminate TOCTOU DNS rebinding.
         $this->dialConnector = $dialConnector ?? new Connector(['dns' => false, 'timeout' => 5.0], $this->loop);
         $this->codec = $codec ?? new FrameCodec();
@@ -158,6 +177,60 @@ final class MultiplexedTunnelServer
         ];
 
         return $desc;
+    }
+
+    /**
+     * Register a named peripheral route using a standard PeripheralRoutePreset.
+     */
+    public function registerPeripheralRoute(
+        string $routeId,
+        string $presetName,
+        string $targetHost = '127.0.0.1',
+        ?int $portOverride = null,
+        ?string $displayName = null,
+    ): NetworkRouteDescriptor {
+        $preset = PeripheralRoutePreset::get($presetName);
+        if ($preset === null) {
+            throw new InvalidArgumentException("Unknown peripheral preset '{$presetName}'.");
+        }
+
+        return $this->registerRoute(
+            routeId: $routeId,
+            displayName: $displayName ?? $preset['display_name'],
+            kind: $preset['kind'],
+            targetHost: $targetHost,
+            targetPort: $portOverride ?? $preset['default_port'],
+            transport: $preset['transport'],
+        );
+    }
+
+    /**
+     * Attach an OS-native or in-memory L3 TUN adapter for Phase 2 VPN exit routing.
+     */
+    public function attachTunAdapter(TunAdapterInterface $tun): void
+    {
+        $this->tunAdapter = $tun;
+        if (!$this->tunListenerBound) {
+            $this->tunListenerBound = true;
+            $tun->onPacket(function (string $rawIpPacket): void {
+                if ($this->policy->isEmergencyStopped()) {
+                    return;
+                }
+                foreach ($this->vpnStreamSinks as $sink) {
+                    $sink($rawIpPacket);
+                }
+            });
+        }
+    }
+
+    public function tunAdapter(): ?TunAdapterInterface
+    {
+        return $this->tunAdapter;
+    }
+
+    public function vpnDroppedPackets(): int
+    {
+        return $this->vpnDroppedPackets;
     }
 
     /**
@@ -280,6 +353,7 @@ final class MultiplexedTunnelServer
      */
     public function panicCloseAllStreams(): void
     {
+        $this->vpnStreamSinks = [];
         foreach ($this->muxers as $mux) {
             $mux->closeAll();
         }
@@ -862,6 +936,19 @@ final class MultiplexedTunnelServer
             }
 
             $opening = true;
+            if ($kind === NetworkRouteKind::VpnExit) {
+                $this->handleVpnExitStream(
+                    $peer,
+                    $stream,
+                    $routeId,
+                    $openTimer,
+                    $earlyAppBytes,
+                    $cleanup,
+                    $failStream,
+                );
+
+                return;
+            }
             $this->authorizer->authorize(
                 peer: $peer,
                 kind: $kind,
@@ -1027,5 +1114,130 @@ final class MultiplexedTunnelServer
                 },
             );
         });
+    }
+
+    private function handleVpnExitStream(
+        \Valgorithms\Rigmesh\Security\TrustedPeer $peer,
+        MuxStream $stream,
+        ?string $routeId,
+        ?TimerInterface &$openTimer,
+        string &$earlyAppBytes,
+        callable $cleanup,
+        callable $failStream,
+    ): void {
+        if ($openTimer !== null) {
+            $this->loop->cancelTimer($openTimer);
+            $openTimer = null;
+        }
+        if ($this->tunAdapter === null) {
+            $failStream('policy_denied', 'VPN exit TUN adapter is not attached on this host.');
+
+            return;
+        }
+
+        $decision = $this->policy->authorize(
+            $peer,
+            \Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope::NetVpnExit,
+            [
+                'active_net_streams' => max(0, $this->activeStreams - 1),
+                'on_battery' => $this->onBattery,
+                'battery_percent' => $this->batteryPercent,
+                'on_metered_network' => $this->onMeteredNetwork,
+                'network_scope' => $this->incomingScope,
+            ],
+        );
+        if (!$decision->allowed) {
+            $failStream('policy_denied', $decision->reason);
+
+            return;
+        }
+
+        $tun = $this->tunAdapter;
+        $mtu = $tun->mtu();
+        $vpnBuf = '';
+        $sinkId = spl_object_id($stream);
+
+        $processBytes = function (string $bytes) use (&$vpnBuf, $tun, $mtu, $stream, $sinkId, $failStream): void {
+            if ($this->policy->isEmergencyStopped()) {
+                unset($this->vpnStreamSinks[$sinkId]);
+                $failStream('policy_denied', 'Emergency stop is active on this host.');
+
+                return;
+            }
+            $vpnBuf .= $bytes;
+            try {
+                $packets = VpnPacketCodec::drain($vpnBuf, $mtu);
+            } catch (Throwable) {
+                unset($this->vpnStreamSinks[$sinkId]);
+                $failStream('malformed_packet', 'Invalid VPN packet framing.');
+
+                return;
+            }
+            foreach ($packets as $pkt) {
+                $check = IpPacketInspector::isDestinationAllowed(
+                    $pkt,
+                    $this->policy,
+                    $this->lanRules,
+                    $this->allowTestNonPublicOverride,
+                );
+                if (!$check['allowed']) {
+                    $this->vpnDroppedPackets++;
+                    continue;
+                }
+                $this->bytesRx += strlen($pkt);
+                try {
+                    $tun->writePacket($pkt);
+                } catch (Throwable) {
+                    unset($this->vpnStreamSinks[$sinkId]);
+                    $stream->reset();
+
+                    return;
+                }
+            }
+        };
+
+        $this->vpnStreamSinks[$sinkId] = function (string $rawIpPacket) use ($stream, $mtu, $sinkId): void {
+            if ($this->policy->isEmergencyStopped() || $stream->isLocalClosed() || $stream->isReset()) {
+                unset($this->vpnStreamSinks[$sinkId]);
+
+                return;
+            }
+            if (strlen($rawIpPacket) < 1 || strlen($rawIpPacket) > $mtu) {
+                return;
+            }
+            try {
+                $frame = VpnPacketCodec::encode($rawIpPacket, $mtu);
+                $this->bytesTx += strlen($rawIpPacket);
+                $stream->write($frame);
+            } catch (Throwable) {
+                unset($this->vpnStreamSinks[$sinkId]);
+            }
+        };
+
+        $detach = function () use ($sinkId, $cleanup): void {
+            unset($this->vpnStreamSinks[$sinkId]);
+            $cleanup();
+        };
+        $stream->onReset($detach);
+        $stream->onClose($detach);
+        $stream->onData(static function (string $chunk) use ($processBytes): void {
+            if ($chunk !== '') {
+                $processBytes($chunk);
+            }
+        });
+
+        try {
+            $stream->write($this->codec->encode(NetControlFrame::ready($routeId)));
+        } catch (Throwable) {
+            $detach();
+
+            return;
+        }
+
+        if ($earlyAppBytes !== '') {
+            $early = $earlyAppBytes;
+            $earlyAppBytes = '';
+            $processBytes($early);
+        }
     }
 }

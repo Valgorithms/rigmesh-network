@@ -8,6 +8,7 @@ use React\EventLoop\LoopInterface;
 use React\Socket\ConnectorInterface;
 use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
 use Valgorithms\Rigmesh\Network\Tunnel\MultiplexedTunnelServer;
+use Valgorithms\Rigmesh\Network\Vpn\TunAdapterInterface;
 use Valgorithms\Rigmesh\Protocol\Dto\NetworkExitDescriptor;
 use Valgorithms\Rigmesh\Protocol\Dto\NetworkRouteDescriptor;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
@@ -82,6 +83,26 @@ final class NetworkServer
         return $this->server->registerRoute($routeId, $displayName, $kind, $targetHost, $targetPort, $transport);
     }
 
+    public function registerPeripheralRoute(
+        string $routeId,
+        string $presetName,
+        string $targetHost = '127.0.0.1',
+        ?int $portOverride = null,
+        ?string $displayName = null,
+    ): NetworkRouteDescriptor {
+        return $this->server->registerPeripheralRoute($routeId, $presetName, $targetHost, $portOverride, $displayName);
+    }
+
+    public function attachTunAdapter(TunAdapterInterface $tun): void
+    {
+        $this->server->attachTunAdapter($tun);
+    }
+
+    public function tunAdapter(): ?TunAdapterInterface
+    {
+        return $this->server->tunAdapter();
+    }
+
     /**
      * @return list<NetworkRouteDescriptor>
      */
@@ -132,6 +153,8 @@ final class NetworkServer
             'active_streams' => $this->server->activeStreams(),
             'bytes_tx' => $this->server->bytesTx(),
             'bytes_rx' => $this->server->bytesRx(),
+            'vpn_attached' => $this->server->tunAdapter() !== null,
+            'vpn_dropped_packets' => $this->server->vpnDroppedPackets(),
             'routes' => array_map(static fn (NetworkRouteDescriptor $r): array => $r->toArray(), $this->server->routes()),
             'exit' => $this->server->exitDescriptor()->toArray(),
         ];
