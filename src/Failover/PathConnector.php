@@ -6,6 +6,7 @@ namespace Valgorithms\Rigmesh\Network\Failover;
 
 use React\EventLoop\Loop;
 use React\EventLoop\LoopInterface;
+use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
 use React\Socket\ConnectionInterface;
 use React\Socket\Connector;
@@ -14,9 +15,9 @@ use React\Socket\SecureConnector;
 use RuntimeException;
 use Throwable;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
 use function React\Promise\reject;
-use function React\Promise\resolve;
 
 /**
  * Walks an ordered fallback ladder of PathCandidates (Direct LAN -> Direct WAN TCP -> Outer TLS 1.3 -> Relay)
@@ -73,23 +74,60 @@ final class PathConnector
         $connector = $this->connectorFor($candidate);
         $dialUri = $this->normalizeDialUri($candidate);
 
-        return $connector->connect($dialUri)->then(
-            static function (ConnectionInterface $conn) use ($candidate, $startedNs, $index): PromiseInterface {
+        /** @var Deferred<array{connection: ConnectionInterface, candidate: PathCandidate, rtt_ms: float, attempts: int}> $deferred */
+        $deferred = new Deferred();
+        $settled = false;
+        $pending = $connector->connect($dialUri);
+
+        $timer = $this->loop->addTimer($candidate->timeoutSeconds, function () use (&$settled, $pending, $candidates, $index, $errors, $candidate, $deferred): void {
+            if ($settled) {
+                return;
+            }
+            $settled = true;
+            if (method_exists($pending, 'cancel')) {
+                $pending->cancel();
+            }
+            $errors[] = $candidate->kind->value . ':timeout';
+            $this->tryCandidate($candidates, $index + 1, $errors)->then(
+                static fn (array $result) => $deferred->resolve($result),
+                static fn (Throwable $err) => $deferred->reject($err),
+            );
+        });
+
+        $pending->then(
+            function (ConnectionInterface $conn) use (&$settled, $timer, $candidate, $startedNs, $index, $deferred): void {
+                if ($settled) {
+                    $conn->close();
+
+                    return;
+                }
+                $settled = true;
+                $this->loop->cancelTimer($timer);
                 $rttMs = (hrtime(true) - $startedNs) / 1e6;
 
-                return resolve([
+                $deferred->resolve([
                     'connection' => $conn,
                     'candidate' => $candidate,
                     'rtt_ms' => $rttMs,
                     'attempts' => $index + 1,
                 ]);
             },
-            function (Throwable $e) use ($candidates, $index, $errors, $candidate): PromiseInterface {
-                $errors[] = $candidate->kind->value . ':' . $e->getMessage();
+            function (Throwable $e) use (&$settled, $timer, $candidates, $index, $errors, $candidate, $deferred): void {
+                if ($settled) {
+                    return;
+                }
+                $settled = true;
+                $this->loop->cancelTimer($timer);
+                $errors[] = $candidate->kind->value . ':' . PrivacySanitizer::sanitizeString($e->getMessage());
 
-                return $this->tryCandidate($candidates, $index + 1, $errors);
+                $this->tryCandidate($candidates, $index + 1, $errors)->then(
+                    static fn (array $result) => $deferred->resolve($result),
+                    static fn (Throwable $err) => $deferred->reject($err),
+                );
             },
         );
+
+        return $deferred->promise();
     }
 
     private function connectorFor(PathCandidate $candidate): ConnectorInterface

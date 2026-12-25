@@ -7,6 +7,7 @@ namespace Valgorithms\Rigmesh\Network\Failover;
 use InvalidArgumentException;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
 use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
 /**
  * Multi-exit and multi-path failover router with EWMA RTT scoring, consecutive-failure
@@ -221,10 +222,11 @@ final class ExitNodePool
             return false;
         }
         $ts = $now ?? (hrtime(true) / 1e9);
+        $safeReason = PrivacySanitizer::sanitizeString($reason);
         $entry = &$this->peers[$peerId];
         $entry['consecutive_failures']++;
         $entry['failures']++;
-        $entry['last_error'] = $reason;
+        $entry['last_error'] = $safeReason;
 
         if ($entry['consecutive_failures'] >= $this->failureThreshold) {
             $entry['circuit_open_until'] = $ts + $this->circuitCooldownSeconds;
@@ -232,7 +234,7 @@ final class ExitNodePool
                 $ranked = $this->rankPeers(true, true, $ts);
                 foreach ($ranked as $candidateId) {
                     if ($candidateId !== $peerId && $this->peers[$candidateId]['circuit_open_until'] <= $ts) {
-                        $this->recordFailover($peerId, $candidateId, 'circuit_opened:' . $reason, $ts);
+                        $this->recordFailover($peerId, $candidateId, 'circuit_opened:' . $safeReason, $ts);
                         break;
                     }
                 }
@@ -343,7 +345,7 @@ final class ExitNodePool
         $this->history[] = [
             'from' => $from,
             'to' => $to,
-            'reason' => $reason,
+            'reason' => PrivacySanitizer::sanitizeString($reason),
             'timestamp_monotonic' => $ts,
         ];
         if (count($this->history) > $this->maxHistory) {

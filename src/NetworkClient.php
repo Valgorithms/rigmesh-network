@@ -24,6 +24,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
 use Valgorithms\Rigmesh\Protocol\Enum\ProxyProtocol;
 use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\TrustStore;
 use Valgorithms\Rigmesh\Transport\Mux\MuxStream;
@@ -321,9 +322,19 @@ final class NetworkClient
         return $out;
     }
 
-    public function sessionFor(string $peerId): ?MultiplexedTunnelClient
+    public function sessionFor(string $peerId, ?TrafficProfile $profile = null): ?MultiplexedTunnelClient
     {
-        return $this->peerSessions[$peerId] ?? null;
+        if ($profile !== null) {
+            return $this->peerSessions[$this->sessionKey($peerId, $profile)] ?? null;
+        }
+        $prefix = $peerId . '|';
+        foreach ($this->peerSessions as $key => $session) {
+            if (str_starts_with($key, $prefix)) {
+                return $session;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -403,7 +414,8 @@ final class NetworkClient
             return reject(new RuntimeException("No connectivity candidates registered for peer '{$peerId}'."));
         }
 
-        $client = $this->peerSessions[$peerId] ?? null;
+        $sessionKey = $this->sessionKey($peerId, $profile);
+        $client = $this->peerSessions[$sessionKey] ?? null;
         if ($client === null) {
             $client = new MultiplexedTunnelClient(
                 identity: $this->identity,
@@ -413,7 +425,7 @@ final class NetworkClient
                 loop: $this->loop,
                 pathConnector: $this->pathConnector,
             );
-            $this->peerSessions[$peerId] = $client;
+            $this->peerSessions[$sessionKey] = $client;
         }
 
         $startedNs = hrtime(true);
@@ -429,12 +441,12 @@ final class NetworkClient
 
                 return $opened;
             },
-            function (Throwable $e) use ($peerId, $client): PromiseInterface {
+            function (Throwable $e) use ($peerId, $sessionKey, $client): PromiseInterface {
                 $msg = strtolower($e->getMessage());
                 if (!str_contains($msg, 'policy_denied') && !str_contains($msg, 'ssrf_blocked')) {
-                    $this->exitPool->recordFailure($peerId, $e->getMessage());
+                    $this->exitPool->recordFailure($peerId, PrivacySanitizer::sanitizeString($e->getMessage()));
                     if (!$client->isReady()) {
-                        unset($this->peerSessions[$peerId]);
+                        unset($this->peerSessions[$sessionKey]);
                         $client->close();
                     }
                 }
@@ -444,13 +456,18 @@ final class NetworkClient
         );
     }
 
+    private function sessionKey(string $peerId, TrafficProfile $profile): string
+    {
+        return $peerId . '|' . $profile->value;
+    }
+
     private function descriptorFor(string $id): NetworkTunnelDescriptor
     {
         $entry = $this->listeners[$id];
         $effectivePeer = $entry['peer_id'] === 'auto-pool'
             ? ($this->exitPool->activePeerId() ?? 'auto-pool')
             : $entry['peer_id'];
-        $session = $this->peerSessions[$effectivePeer] ?? null;
+        $session = $this->sessionFor($effectivePeer, $entry['profile']) ?? $this->sessionFor($effectivePeer);
 
         return new NetworkTunnelDescriptor(
             tunnelId: $entry['id'],

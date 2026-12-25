@@ -25,6 +25,7 @@ final class IpRangeMatcher
         '172.16.0.0/12',    // RFC 1918 private
         '192.0.0.0/24',     // IETF protocol assignments
         '192.0.2.0/24',     // TEST-NET-1
+        '192.88.99.0/24',   // RFC 7526 6to4 relay anycast
         '192.168.0.0/16',   // RFC 1918 private
         '198.18.0.0/15',    // Benchmarking
         '198.51.100.0/24',  // TEST-NET-2
@@ -37,23 +38,39 @@ final class IpRangeMatcher
     private const array NON_PUBLIC_IPV6_CIDRS = [
         '::/128',           // Unspecified
         '::1/128',          // Loopback
+        '::/96',            // Deprecated IPv4-compatible IPv6 (e.g. ::127.0.0.1)
+        '::ffff:0:0:0/96',  // RFC 2765 IPv4-translated
         '64:ff9b::/96',     // NAT64 well-known prefix
         '64:ff9b:1::/48',   // NAT64 local-use
         '100::/64',         // Discard-only
+        '2001:10::/28',     // RFC 4843 ORCHID
+        '2001:20::/28',     // RFC 7343 ORCHIDv2
         '2001:db8::/32',    // Documentation
         'fc00::/7',         // Unique local address (ULA)
         'fe80::/10',        // Link-local
+        'fec0::/10',        // Deprecated site-local
         'ff00::/8',         // Multicast
     ];
 
     /**
-     * Normalize a raw IPv4/IPv6 string (stripping optional [brackets]). Returns null if not a valid IP literal.
+     * Normalize a raw IPv4/IPv6 string (stripping optional [brackets] and IPv6 %zone).
+     * Returns null if not a valid IP literal.
      */
     public static function normalizeIp(string $raw): ?string
     {
         $trimmed = trim($raw);
         if (str_starts_with($trimmed, '[') && str_ends_with($trimmed, ']')) {
             $trimmed = substr($trimmed, 1, -1);
+            if (!str_contains($trimmed, ':')) {
+                return null;
+            }
+        }
+        $zonePos = strpos($trimmed, '%');
+        if ($zonePos !== false) {
+            if (!str_contains($trimmed, ':')) {
+                return null;
+            }
+            $trimmed = substr($trimmed, 0, $zonePos);
         }
         $packed = @inet_pton($trimmed);
         if ($packed === false) {
@@ -81,6 +98,19 @@ final class IpRangeMatcher
         }
 
         return self::matchesCidr($norm, '127.0.0.0/8') || self::matchesCidr($norm, '::1/128');
+    }
+
+    public static function isLoopbackOrUnspecified(string $ip): bool
+    {
+        $norm = self::normalizeIp($ip);
+        if ($norm === null) {
+            return false;
+        }
+
+        return self::matchesCidr($norm, '127.0.0.0/8')
+            || self::matchesCidr($norm, '0.0.0.0/8')
+            || self::matchesCidr($norm, '::1/128')
+            || self::matchesCidr($norm, '::/128');
     }
 
     /**
