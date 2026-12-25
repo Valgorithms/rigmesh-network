@@ -28,9 +28,6 @@ use function React\Promise\resolve;
  */
 final class ReactAsyncDnsResolver implements DnsResolverInterface
 {
-    /** @var list<string> */
-    private const array FALLBACK_NAMESERVERS = ['1.1.1.1', '8.8.8.8'];
-
     private readonly LoopInterface $loop;
     private readonly float $timeoutSeconds;
     /** @var list<string>|null */
@@ -144,19 +141,7 @@ final class ReactAsyncDnsResolver implements DnsResolverInterface
         if ($this->nameservers !== null && $this->nameservers !== []) {
             $config->nameservers = array_values($this->nameservers);
         } else {
-            if (DIRECTORY_SEPARATOR !== '\\') {
-                try {
-                    $loaded = Config::loadResolvConfBlocking();
-                    if ($loaded->nameservers !== []) {
-                        $config->nameservers = $loaded->nameservers;
-                    }
-                } catch (Throwable) {
-                    // Fall through to explicit defaults.
-                }
-            }
-            if ($config->nameservers === []) {
-                $config->nameservers = self::FALLBACK_NAMESERVERS;
-            }
+            $config->nameservers = SystemNameserverDiscovery::discover();
         }
 
         $this->resolver = (new Factory())->createCached($config, $this->loop);

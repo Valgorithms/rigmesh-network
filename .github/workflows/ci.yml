@@ -26,3 +26,22 @@ jobs:
           coverage: none
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
+
+  tun-bridge-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/tun_bridge -B native/tun_bridge/build
+      - run: cmake --build native/tun_bridge/build
+      - run: ctest --test-dir native/tun_bridge/build --output-on-failure -V
+
+  tun-bridge-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native/tun_bridge -B native/tun_bridge/build
+      - run: cmake --build native/tun_bridge/build --config Release
+      - run: ctest --test-dir native/tun_bridge/build -C Release --output-on-failure -V
