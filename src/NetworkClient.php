@@ -128,6 +128,7 @@ final class NetworkClient
             $sockId = spl_object_id($local);
             $sockets[$sockId] = $local;
             $early = '';
+            $localEof = false;
             $closed = false;
             /** @var MuxStream|null $muxStream */
             $muxStream = null;
@@ -165,7 +166,8 @@ final class NetworkClient
                 }
                 $early .= $chunk;
             });
-            $local->on('end', static function () use (&$muxStream): void {
+            $local->on('end', static function () use (&$localEof, &$muxStream): void {
+                $localEof = true;
                 if ($muxStream !== null && !$muxStream->isLocalClosed()) {
                     $muxStream->close();
                 }
@@ -174,7 +176,7 @@ final class NetworkClient
             $local->on('error', $cleanup);
 
             $this->openStreamOnPeer($peerId, $kind, $remoteHost, $remotePort, $routeId, $profile)->then(
-                static function (array $opened) use ($local, &$early, &$closed, &$muxStream, $cleanup): void {
+                static function (array $opened) use ($local, &$early, &$localEof, &$closed, &$muxStream, $cleanup): void {
                     if ($closed) {
                         $opened['stream']->close();
 
@@ -199,6 +201,11 @@ final class NetworkClient
                     if (($opened['trailing_bytes'] ?? '') !== '') {
                         $local->write($opened['trailing_bytes']);
                     }
+                    if ($stream->isReset()) {
+                        $cleanup();
+
+                        return;
+                    }
                     if ($early !== '') {
                         try {
                             $stream->write($early);
@@ -208,6 +215,12 @@ final class NetworkClient
                             return;
                         }
                         $early = '';
+                    }
+                    if ($localEof && !$stream->isLocalClosed()) {
+                        $stream->close();
+                    }
+                    if ($stream->isRemoteClosed() && !$closed) {
+                        $local->end();
                     }
                 },
                 $cleanup,

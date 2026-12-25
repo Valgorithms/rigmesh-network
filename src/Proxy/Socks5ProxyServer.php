@@ -98,6 +98,7 @@ final class Socks5ProxyServer
         $state = 'greeting'; // greeting -> request -> opening -> streaming
         $buf = '';
         $early = '';
+        $localEof = false;
         $closed = false;
         /** @var MuxStream|null $muxStream */
         $muxStream = null;
@@ -117,7 +118,8 @@ final class Socks5ProxyServer
 
         $conn->on('close', $cleanup);
         $conn->on('error', $cleanup);
-        $conn->on('end', static function () use (&$muxStream): void {
+        $conn->on('end', static function () use (&$localEof, &$muxStream): void {
+            $localEof = true;
             if ($muxStream !== null && !$muxStream->isLocalClosed()) {
                 $muxStream->close();
             }
@@ -129,6 +131,7 @@ final class Socks5ProxyServer
             &$state,
             &$buf,
             &$early,
+            &$localEof,
             &$closed,
             &$muxStream,
             $cleanup,
@@ -208,6 +211,11 @@ final class Socks5ProxyServer
                 $port = $parsed['port'];
                 $buf = $parsed['rest'];
                 if ($buf !== '') {
+                    if (strlen($early) + strlen($buf) > self::MAX_EARLY_BYTES) {
+                        $cleanup();
+
+                        return;
+                    }
                     $early .= $buf;
                     $buf = '';
                 }
@@ -218,6 +226,7 @@ final class Socks5ProxyServer
                         $conn,
                         &$state,
                         &$early,
+                        &$localEof,
                         &$closed,
                         &$muxStream,
                         $cleanup,
@@ -250,6 +259,11 @@ final class Socks5ProxyServer
                         if (($opened['trailing_bytes'] ?? '') !== '') {
                             $conn->write($opened['trailing_bytes']);
                         }
+                        if ($stream->isReset()) {
+                            $cleanup();
+
+                            return;
+                        }
                         if ($early !== '') {
                             try {
                                 $stream->write($early);
@@ -259,6 +273,12 @@ final class Socks5ProxyServer
                                 return;
                             }
                             $early = '';
+                        }
+                        if ($localEof && !$stream->isLocalClosed()) {
+                            $stream->close();
+                        }
+                        if ($stream->isRemoteClosed() && !$closed) {
+                            $conn->end();
                         }
                     },
                     function (Throwable $e) use ($conn, $connId, &$closed): void {

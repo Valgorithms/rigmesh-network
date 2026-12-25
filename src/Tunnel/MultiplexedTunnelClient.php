@@ -22,6 +22,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
 use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 use Valgorithms\Rigmesh\Protocol\Framing\Frame;
 use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SecureSession;
 use Valgorithms\Rigmesh\Security\SessionHandshake;
@@ -47,6 +48,7 @@ final class MultiplexedTunnelClient
     private readonly float $handshakeTimeoutSeconds;
     private readonly float $openStreamTimeoutSeconds;
     private readonly int $maxMissedKeepalives;
+    private readonly float $keepaliveIntervalSeconds;
 
     private ?ConnectionInterface $conn = null;
     private ?SecureSession $txSession = null;
@@ -78,14 +80,18 @@ final class MultiplexedTunnelClient
         float $handshakeTimeoutSeconds = 5.0,
         float $openStreamTimeoutSeconds = 10.0,
         int $maxMissedKeepalives = 3,
+        ?float $keepaliveIntervalSeconds = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->pathConnector = $pathConnector ?? new PathConnector($this->loop);
         $this->codec = $codec ?? new FrameCodec();
         $this->profileConfig = TrafficProfileConfig::forProfile($profile);
-        $this->handshakeTimeoutSeconds = max(0.25, $handshakeTimeoutSeconds);
-        $this->openStreamTimeoutSeconds = max(0.25, $openStreamTimeoutSeconds);
+        $this->handshakeTimeoutSeconds = max(0.05, $handshakeTimeoutSeconds);
+        $this->openStreamTimeoutSeconds = max(0.05, $openStreamTimeoutSeconds);
         $this->maxMissedKeepalives = max(1, $maxMissedKeepalives);
+        $this->keepaliveIntervalSeconds = $keepaliveIntervalSeconds !== null
+            ? max(0.0, $keepaliveIntervalSeconds)
+            : (float) $this->profileConfig->keepaliveSeconds;
     }
 
     public function isReady(): bool
@@ -178,9 +184,10 @@ final class MultiplexedTunnelClient
                 $settled = false;
 
                 $fail = function (string $reason) use (&$settled, $deferred): void {
+                    $shouldReject = !$settled;
+                    $settled = true;
                     $this->resetTransportState();
-                    if (!$settled) {
-                        $settled = true;
+                    if ($shouldReject) {
                         $deferred->reject(new RuntimeException($reason));
                     }
                 };
@@ -196,7 +203,7 @@ final class MultiplexedTunnelClient
                     $fail('Peer transport closed.');
                 });
                 $conn->on('error', static function (Throwable $e) use ($fail): void {
-                    $fail('Peer transport error: ' . $e->getMessage());
+                    $fail('Peer transport error: ' . PrivacySanitizer::sanitizeString($e->getMessage()));
                 });
 
                 $conn->on('data', function (string $chunk) use (&$buffer, $handshake, &$settled, $deferred, $fail): void {
@@ -228,7 +235,7 @@ final class MultiplexedTunnelClient
                                     $this->handshakeTimer = null;
                                 }
                             } catch (Throwable $e) {
-                                $fail('Handshake verification failed: ' . $e->getMessage());
+                                $fail('Handshake verification failed: ' . PrivacySanitizer::sanitizeString($e->getMessage()));
 
                                 return;
                             }
@@ -282,7 +289,7 @@ final class MultiplexedTunnelClient
                             // Keepalive acknowledged ($missedKeepalives already reset).
                         } elseif ($op === NetControlFrame::OP_REKEY_ACK) {
                             $epoch = (int) ($inner->header['epoch'] ?? 0);
-                            if ($epoch <= $this->rekeyEpoch) {
+                            if (!$this->rekeyPending || $epoch !== $this->rekeyEpoch + 1) {
                                 $fail('Invalid rekey acknowledgement epoch.');
 
                                 return;
@@ -290,6 +297,14 @@ final class MultiplexedTunnelClient
                             $this->rxSession = $this->rxSession->rekey($epoch);
                             $this->rekeyEpoch = $epoch;
                             $this->rekeyPending = false;
+                        }
+
+                        if (
+                            !$this->rekeyPending
+                            && $this->rxSession !== null
+                            && $this->rxSession->needsRekey($this->profileConfig->rekeyAfterBytes, $this->profileConfig->rekeyAfterPackets)
+                        ) {
+                            $this->triggerRekey();
                         }
                     }
                 });
@@ -367,20 +382,19 @@ final class MultiplexedTunnelClient
                 }
                 $ctrlBuf .= $chunk;
                 try {
-                    $frames = $this->codec->drain($ctrlBuf);
+                    $reply = NetControlFrame::drainOne($ctrlBuf, $this->codec);
                 } catch (Throwable $e) {
                     $settled = true;
                     $cancelOpenTimer();
                     $stream->reset();
-                    $deferred->reject(new RuntimeException('Malformed control reply: ' . $e->getMessage()));
+                    $deferred->reject(new RuntimeException('Malformed control reply: ' . PrivacySanitizer::sanitizeString($e->getMessage())));
 
                     return;
                 }
-                if ($frames === []) {
+                if ($reply === null) {
                     return;
                 }
 
-                $reply = $frames[0];
                 $op = (string) ($reply->header['op'] ?? '');
                 if ($op === NetControlFrame::OP_READY) {
                     $ready = true;
@@ -438,7 +452,10 @@ final class MultiplexedTunnelClient
 
         if (
             !$this->rekeyPending
-            && $this->txSession->needsRekey($this->profileConfig->rekeyAfterBytes, $this->profileConfig->rekeyAfterPackets)
+            && (
+                $this->txSession->needsRekey($this->profileConfig->rekeyAfterBytes, $this->profileConfig->rekeyAfterPackets)
+                || ($this->rxSession !== null && $this->rxSession->needsRekey($this->profileConfig->rekeyAfterBytes, $this->profileConfig->rekeyAfterPackets))
+            )
         ) {
             $this->triggerRekey();
         }
@@ -450,10 +467,10 @@ final class MultiplexedTunnelClient
             $this->loop->cancelTimer($this->keepaliveTimer);
             $this->keepaliveTimer = null;
         }
-        if ($this->profileConfig->keepaliveSeconds <= 0) {
+        if ($this->keepaliveIntervalSeconds <= 0.0) {
             return;
         }
-        $this->keepaliveTimer = $this->loop->addPeriodicTimer((float) $this->profileConfig->keepaliveSeconds, function (): void {
+        $this->keepaliveTimer = $this->loop->addPeriodicTimer($this->keepaliveIntervalSeconds, function (): void {
             if (!$this->isReady()) {
                 return;
             }
@@ -483,7 +500,9 @@ final class MultiplexedTunnelClient
         $this->conn = null;
         $this->txSession = null;
         $this->rxSession = null;
+        $this->activePathKind = null;
         $this->connectPromise = null;
+        $this->rekeyEpoch = 0;
         $this->rekeyPending = false;
         $this->missedKeepalives = 0;
     }

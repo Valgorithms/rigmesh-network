@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Valgorithms\Rigmesh\Network\Tests;
 
 use PHPUnit\Framework\TestCase;
+use React\Dns\Model\Message;
+use React\Dns\Resolver\ResolverInterface as ReactDnsResolverInterface;
 use React\EventLoop\StreamSelectLoop;
 use React\Promise\Deferred;
 use React\Promise\PromiseInterface;
@@ -14,6 +16,8 @@ use React\Socket\ConnectorInterface;
 use React\Socket\SocketServer;
 use RuntimeException;
 use Throwable;
+use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
+use Valgorithms\Rigmesh\Network\Dns\StaticDnsResolver;
 use Valgorithms\Rigmesh\Network\Failover\ExitNodePool;
 use Valgorithms\Rigmesh\Network\Failover\PathCandidate;
 use Valgorithms\Rigmesh\Network\Failover\PathConnector;
@@ -24,6 +28,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
 use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 
 use function React\Promise\reject;
+use function React\Promise\resolve;
 
 final class ProfileAndFailoverTest extends TestCase
 {
@@ -179,5 +184,94 @@ final class ProfileAndFailoverTest extends TestCase
         );
         self::assertNotNull($errMsg);
         self::assertStringNotContainsString('192.168.42.99', $errMsg);
+    }
+
+    public function testReactAsyncDnsResolverCombinesRecordsCancelsOnTimeoutAndPathConnectorResolvesHostname(): void
+    {
+        $loop = new StreamSelectLoop();
+
+        $cancelledCount = 0;
+        $stubReactDns = new class($cancelledCount) implements ReactDnsResolverInterface {
+            public function __construct(public int &$cancelledCount)
+            {
+            }
+
+            public function resolve($domain): PromiseInterface
+            {
+                return reject(new RuntimeException('Unused'));
+            }
+
+            public function resolveAll($domain, $type): PromiseInterface
+            {
+                if ($domain === 'dual.example') {
+                    return $type === Message::TYPE_A
+                        ? resolve(['93.184.216.34'])
+                        : resolve(['2606:4700:4700::1111']);
+                }
+                if ($domain === 'blackhole.example') {
+                    $d = new Deferred(function (): void {
+                        $this->cancelledCount++;
+                    });
+
+                    return $d->promise();
+                }
+
+                return reject(new RuntimeException('NXDOMAIN'));
+            }
+        };
+
+        $asyncDns = new ReactAsyncDnsResolver($loop, $stubReactDns, timeoutSeconds: 0.12);
+
+        // Literal IP bypasses inner resolver synchronously.
+        $litRes = null;
+        $asyncDns->resolve('::ffff:127.0.0.1')->then(static function (array $ips) use (&$litRes): void {
+            $litRes = $ips;
+        });
+        self::assertSame(['127.0.0.1'], $litRes);
+
+        // Dual-stack A + AAAA resolution merges both record families.
+        $dualRes = null;
+        $asyncDns->resolve('dual.example')->then(static function (array $ips) use (&$dualRes): void {
+            $dualRes = $ips;
+        });
+        self::assertSame(['93.184.216.34', '2606:4700:4700::1111'], $dualRes);
+
+        // Blackholed DNS query times out cleanly and cancels both pending A/AAAA lookups.
+        $timeoutErr = null;
+        $guard = $loop->addTimer(2.0, static fn () => $loop->stop());
+        $asyncDns->resolve('blackhole.example')->then(
+            null,
+            static function (Throwable $e) use (&$timeoutErr, $loop): void {
+                $timeoutErr = $e->getMessage();
+                $loop->stop();
+            },
+        );
+        $loop->run();
+        $loop->cancelTimer($guard);
+        self::assertNotNull($timeoutErr);
+        self::assertStringContainsString('timed out', strtolower($timeoutErr));
+        self::assertSame(2, $cancelledCount);
+
+        // PathConnector resolves hostname candidates using its injected async DnsResolverInterface.
+        $target = new SocketServer('127.0.0.1:0', [], $loop);
+        $targetPort = (int) parse_url((string) $target->getAddress(), PHP_URL_PORT);
+        $staticDns = new StaticDnsResolver(['relay.example' => ['127.0.0.1']]);
+        $hostConnector = new PathConnector($loop, null, $staticDns);
+
+        $connected = null;
+        $guard2 = $loop->addTimer(2.0, static fn () => $loop->stop());
+        $hostConnector->connectWithFallback([
+            new PathCandidate(NetworkPathKind::BlindRelayTcp, "relay.example:{$targetPort}", timeoutSeconds: 1.0),
+        ])->then(static function (array $res) use (&$connected, $loop): void {
+            $connected = $res;
+            $res['connection']->close();
+            $loop->stop();
+        });
+        $loop->run();
+        $loop->cancelTimer($guard2);
+        $target->close();
+
+        self::assertNotNull($connected);
+        self::assertSame(NetworkPathKind::BlindRelayTcp, $connected['candidate']->kind);
     }
 }

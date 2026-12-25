@@ -14,6 +14,9 @@ use React\Socket\ConnectorInterface;
 use React\Socket\SecureConnector;
 use RuntimeException;
 use Throwable;
+use Valgorithms\Rigmesh\Network\Acl\IpRangeMatcher;
+use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
+use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
 use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
 
@@ -27,13 +30,19 @@ final class PathConnector
 {
     private readonly LoopInterface $loop;
     private readonly ConnectorInterface $tcpConnector;
+    private readonly DnsResolverInterface $dnsResolver;
+    private readonly bool $customConnectorProvided;
 
     public function __construct(
         ?LoopInterface $loop = null,
         ?ConnectorInterface $tcpConnector = null,
+        ?DnsResolverInterface $dnsResolver = null,
     ) {
         $this->loop = $loop ?? Loop::get();
-        $this->tcpConnector = $tcpConnector ?? new Connector(['dns' => false, 'timeout' => 5.0], $this->loop);
+        $this->customConnectorProvided = $tcpConnector !== null;
+        // Disable internal Connector timeout so PathCandidate::$timeoutSeconds is authoritative (even > 5s).
+        $this->tcpConnector = $tcpConnector ?? new Connector(['dns' => false, 'timeout' => false], $this->loop);
+        $this->dnsResolver = $dnsResolver ?? new ReactAsyncDnsResolver($this->loop);
     }
 
     /**
@@ -71,21 +80,20 @@ final class PathConnector
         }
 
         $startedNs = hrtime(true);
-        $connector = $this->connectorFor($candidate);
         $dialUri = $this->normalizeDialUri($candidate);
+        $dialPromise = $this->dialCandidate($candidate, $dialUri);
 
         /** @var Deferred<array{connection: ConnectionInterface, candidate: PathCandidate, rtt_ms: float, attempts: int}> $deferred */
         $deferred = new Deferred();
         $settled = false;
-        $pending = $connector->connect($dialUri);
 
-        $timer = $this->loop->addTimer($candidate->timeoutSeconds, function () use (&$settled, $pending, $candidates, $index, $errors, $candidate, $deferred): void {
+        $timer = $this->loop->addTimer($candidate->timeoutSeconds, function () use (&$settled, $dialPromise, $candidates, $index, $errors, $candidate, $deferred): void {
             if ($settled) {
                 return;
             }
             $settled = true;
-            if (method_exists($pending, 'cancel')) {
-                $pending->cancel();
+            if (method_exists($dialPromise, 'cancel')) {
+                $dialPromise->cancel();
             }
             $errors[] = $candidate->kind->value . ':timeout';
             $this->tryCandidate($candidates, $index + 1, $errors)->then(
@@ -94,7 +102,7 @@ final class PathConnector
             );
         });
 
-        $pending->then(
+        $dialPromise->then(
             function (ConnectionInterface $conn) use (&$settled, $timer, $candidate, $startedNs, $index, $deferred): void {
                 if ($settled) {
                     $conn->close();
@@ -130,7 +138,39 @@ final class PathConnector
         return $deferred->promise();
     }
 
-    private function connectorFor(PathCandidate $candidate): ConnectorInterface
+    /**
+     * @return PromiseInterface<ConnectionInterface>
+     */
+    private function dialCandidate(PathCandidate $candidate, string $dialUri): PromiseInterface
+    {
+        $parts = parse_url($dialUri);
+        $host = is_array($parts) ? (string) ($parts['host'] ?? '') : '';
+        $port = is_array($parts) ? (int) ($parts['port'] ?? 0) : 0;
+
+        // If using the default IP-literal connector and the candidate specifies a hostname (e.g. a relay domain),
+        // resolve it asynchronously without Windows wmic and preserve the original hostname for TLS SNI.
+        if (!$this->customConnectorProvided && $host !== '' && $port > 0 && IpRangeMatcher::normalizeIp($host) === null) {
+            $sni = $candidate->tlsServerName ?? $host;
+            $connector = $this->connectorFor($candidate, $sni);
+
+            return $this->dnsResolver->resolve($host)->then(
+                static function (array $ips) use ($connector, $candidate, $port): PromiseInterface {
+                    if ($ips === []) {
+                        return reject(new RuntimeException('Candidate DNS lookup returned no addresses.'));
+                    }
+                    $ip = $ips[0];
+                    $scheme = $candidate->usesOuterTls() ? 'tls://' : 'tcp://';
+                    $resolvedUri = str_contains($ip, ':') ? "{$scheme}[{$ip}]:{$port}" : "{$scheme}{$ip}:{$port}";
+
+                    return $connector->connect($resolvedUri);
+                },
+            );
+        }
+
+        return $this->connectorFor($candidate)->connect($dialUri);
+    }
+
+    private function connectorFor(PathCandidate $candidate, ?string $sniOverride = null): ConnectorInterface
     {
         $base = $this->tcpConnector;
         if (!$candidate->usesOuterTls()) {
@@ -145,8 +185,9 @@ final class PathConnector
             'allow_self_signed' => true,
             'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT,
         ];
-        if ($candidate->tlsServerName !== null && $candidate->tlsServerName !== '') {
-            $tlsContext['peer_name'] = $candidate->tlsServerName;
+        $sni = $sniOverride ?? $candidate->tlsServerName;
+        if ($sni !== null && $sni !== '') {
+            $tlsContext['peer_name'] = $sni;
             $tlsContext['SNI_enabled'] = true;
         }
 
