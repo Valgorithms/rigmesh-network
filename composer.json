@@ -1,0 +1,52 @@
+{
+    "name": "valgorithms/rigmesh-network",
+    "description": "Scoped multiplexed AEAD tunnels, allowlisted LAN peripheral forwarding, adaptive exit-node proxy (SOCKS5/HTTP CONNECT), and multi-path failover for rigmesh.",
+    "type": "library",
+    "license": "MIT",
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-protocol.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-security.git"
+        },
+        {
+            "type": "vcs",
+            "url": "https://github.com/Valgorithms/rigmesh-transport.git"
+        }
+    ],
+    "require": {
+        "php": "^8.6",
+        "ext-openssl": "*",
+        "ext-sodium": "*",
+        "react/event-loop": "^1.5",
+        "react/promise": "^3.2",
+        "react/socket": "^1.16",
+        "valgorithms/rigmesh-protocol": "dev-master",
+        "valgorithms/rigmesh-security": "dev-master",
+        "valgorithms/rigmesh-transport": "dev-master"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^12.0 || ^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Network\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Valgorithms\\Rigmesh\\Network\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "dev",
+    "prefer-stable": true
+}

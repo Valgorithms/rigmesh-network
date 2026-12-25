@@ -1,0 +1,755 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Network\Tunnel;
+
+use InvalidArgumentException;
+use React\EventLoop\Loop;
+use React\EventLoop\LoopInterface;
+use React\Socket\ConnectionInterface;
+use React\Socket\Connector;
+use React\Socket\ConnectorInterface;
+use React\Socket\SecureServer;
+use React\Socket\ServerInterface;
+use React\Socket\SocketServer;
+use Throwable;
+use Valgorithms\Rigmesh\Network\Acl\TargetAuthorizer;
+use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
+use Valgorithms\Rigmesh\Network\Dns\SystemDnsResolver;
+use Valgorithms\Rigmesh\Network\Failover\TlsCertificateGenerator;
+use Valgorithms\Rigmesh\Network\Limiter\TokenBucketLimiter;
+use Valgorithms\Rigmesh\Network\Profile\TrafficProfileConfig;
+use Valgorithms\Rigmesh\Network\Protocol\NetControlFrame;
+use Valgorithms\Rigmesh\Protocol\Dto\NetworkExitDescriptor;
+use Valgorithms\Rigmesh\Protocol\Dto\NetworkRouteDescriptor;
+use Valgorithms\Rigmesh\Protocol\Enum\CipherSuite;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkRouteKind;
+use Valgorithms\Rigmesh\Protocol\Enum\NetworkScope;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\Provenance;
+use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
+use Valgorithms\Rigmesh\Protocol\Framing\Frame;
+use Valgorithms\Rigmesh\Protocol\Framing\FrameCodec;
+use Valgorithms\Rigmesh\Protocol\Privacy\PrivacySanitizer;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SecureSession;
+use Valgorithms\Rigmesh\Security\SessionHandshake;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\Mux\MuxStream;
+use Valgorithms\Rigmesh\Transport\Mux\StreamMultiplexer;
+
+/**
+ * Authenticated, encrypted, multiplexed network tunnel & exit-proxy server.
+ *
+ * Accepts TCP or outer-TLS 1.3 peer connections, negotiates RIGMESH-HS-V2 (or V1 fallback)
+ * cipher suite and bucketed AEAD padding, multiplexes logical streams via StreamMultiplexer,
+ * enforces SharePolicy + TargetAuthorizer (loopback, allowlisted LAN, SSRF-guarded internet proxy),
+ * enforces TokenBucketLimiter bandwidth caps, and supports instant panicClose() / emergency stop teardown.
+ */
+final class MultiplexedTunnelServer
+{
+    private readonly LoopInterface $loop;
+    private readonly ConnectorInterface $dialConnector;
+    private readonly FrameCodec $codec;
+    private readonly TargetAuthorizer $authorizer;
+    private readonly TokenBucketLimiter $limiter;
+    private readonly TrafficProfileConfig $profileConfig;
+
+    private ?ServerInterface $tcpServer = null;
+    private ?ServerInterface $tlsServer = null;
+    private ?string $ephemeralPemPath = null;
+
+    /** @var array<string, array{descriptor: NetworkRouteDescriptor, host: string, port: int}> */
+    private array $routes = [];
+
+    /** @var array<int, ConnectionInterface> */
+    private array $peerConnections = [];
+
+    /** @var array<int, ConnectionInterface> */
+    private array $targetConnections = [];
+
+    /** @var array<int, StreamMultiplexer> */
+    private array $muxers = [];
+
+    private int $activeStreams = 0;
+    private int $bytesTx = 0;
+    private int $bytesRx = 0;
+    private bool $onBattery = false;
+    private int $batteryPercent = 100;
+    private bool $onMeteredNetwork = false;
+
+    public function __construct(
+        private readonly DeviceIdentity $identity,
+        private readonly TrustStore $trustStore,
+        private readonly SharePolicy $policy,
+        ?LoopInterface $loop = null,
+        ?ConnectorInterface $dialConnector = null,
+        ?DnsResolverInterface $dnsResolver = null,
+        TrafficProfile $defaultProfile = TrafficProfile::Auto,
+        private readonly NetworkScope $incomingScope = NetworkScope::Lan,
+        private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
+        bool $allowTestNonPublicOverride = false,
+        ?FrameCodec $codec = null,
+    ) {
+        $this->loop = $loop ?? Loop::get();
+        // Always dial literal resolved IPs directly with DNS disabled to eliminate TOCTOU DNS rebinding.
+        $this->dialConnector = $dialConnector ?? new Connector(['dns' => false, 'timeout' => 5.0], $this->loop);
+        $this->codec = $codec ?? new FrameCodec();
+        $this->authorizer = new TargetAuthorizer(
+            $policy,
+            $dnsResolver ?? new SystemDnsResolver(),
+            $allowTestNonPublicOverride,
+        );
+        $this->limiter = new TokenBucketLimiter($policy->maxProxyBitrateKbps);
+        $this->profileConfig = TrafficProfileConfig::forProfile($defaultProfile);
+    }
+
+    public function setHostEnvironmentState(bool $onBattery, int $batteryPercent = 100, bool $onMeteredNetwork = false): void
+    {
+        $this->onBattery = $onBattery;
+        $this->batteryPercent = max(0, min(100, $batteryPercent));
+        $this->onMeteredNetwork = $onMeteredNetwork;
+    }
+
+    /**
+     * Register a named route alias (e.g. a LAN printer or local dev service) so clients can open
+     * routes by opaque route_id without learning raw host LAN IP addresses.
+     */
+    public function registerRoute(
+        string $routeId,
+        string $displayName,
+        NetworkRouteKind $kind,
+        string $targetHost,
+        int $targetPort,
+        string $transport = 'tcp',
+    ): NetworkRouteDescriptor {
+        $cleanId = trim($routeId);
+        if ($cleanId === '' || $targetPort < 1 || $targetPort > 65535) {
+            throw new InvalidArgumentException('Invalid route_id or targetPort.');
+        }
+
+        $desc = new NetworkRouteDescriptor(
+            routeId: $cleanId,
+            displayName: $displayName,
+            kind: $kind,
+            transport: $transport,
+            port: $targetPort,
+            peerId: $this->identity->peerId,
+            provenance: Provenance::Measured,
+            osEnv: $this->osEnv,
+        );
+        $this->routes[$cleanId] = [
+            'descriptor' => $desc,
+            'host' => $targetHost,
+            'port' => $targetPort,
+        ];
+
+        return $desc;
+    }
+
+    /**
+     * @return list<NetworkRouteDescriptor>
+     */
+    public function routes(): array
+    {
+        return array_values(array_map(
+            static fn (array $entry): NetworkRouteDescriptor => $entry['descriptor'],
+            $this->routes,
+        ));
+    }
+
+    public function listen(string $uri = '127.0.0.1:0'): string
+    {
+        if ($this->tcpServer !== null) {
+            return (string) $this->tcpServer->getAddress();
+        }
+        $server = new SocketServer($uri, [], $this->loop);
+        $server->on('connection', function (ConnectionInterface $conn): void {
+            $this->handlePeerConnection($conn);
+        });
+        $this->tcpServer = $server;
+
+        return (string) $server->getAddress();
+    }
+
+    /**
+     * Listen with outer TLS 1.3 encapsulation (for public Wi-Fi / strict firewall traversal).
+     * Inner mutual Ed25519+X25519 AEAD handshake still authenticates the peer end-to-end.
+     */
+    public function listenTls(string $uri = '127.0.0.1:0', ?string $pemPath = null): string
+    {
+        if ($this->tlsServer !== null) {
+            return (string) $this->tlsServer->getAddress();
+        }
+        if ($pemPath === null) {
+            $pemPath = TlsCertificateGenerator::createEphemeralPem();
+            $this->ephemeralPemPath = $pemPath;
+        }
+        $raw = new SocketServer($uri, [], $this->loop);
+        $secure = new SecureServer($raw, $this->loop, [
+            'local_cert' => $pemPath,
+            'allow_self_signed' => true,
+            'verify_peer' => false,
+            'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_3_SERVER | STREAM_CRYPTO_METHOD_TLSv1_2_SERVER,
+        ]);
+        $secure->on('connection', function (ConnectionInterface $conn): void {
+            $this->handlePeerConnection($conn);
+        });
+        $this->tlsServer = $secure;
+
+        return (string) $secure->getAddress();
+    }
+
+    public function address(): ?string
+    {
+        return $this->tcpServer?->getAddress();
+    }
+
+    public function tlsAddress(): ?string
+    {
+        return $this->tlsServer?->getAddress();
+    }
+
+    public function activeStreams(): int
+    {
+        return $this->activeStreams;
+    }
+
+    public function activePeers(): int
+    {
+        return count($this->peerConnections);
+    }
+
+    public function bytesTx(): int
+    {
+        return $this->bytesTx;
+    }
+
+    public function bytesRx(): int
+    {
+        return $this->bytesRx;
+    }
+
+    public function exitDescriptor(): NetworkExitDescriptor
+    {
+        $paths = [];
+        if ($this->tcpServer !== null) {
+            $paths[] = NetworkPathKind::DirectLanTcp;
+        }
+        if ($this->tlsServer !== null) {
+            $paths[] = NetworkPathKind::TlsTcp;
+        }
+        if ($paths === []) {
+            $paths[] = NetworkPathKind::DirectLanTcp;
+        }
+
+        return new NetworkExitDescriptor(
+            peerId: $this->identity->peerId,
+            loopbackTunnelEnabled: $this->policy->allowedTunnelPorts !== [],
+            lanForwardEnabled: $this->policy->allowedLanTargets !== [],
+            internetProxyEnabled: $this->policy->allowInternetProxy,
+            vpnExitEnabled: $this->policy->allowVpnExit,
+            supportedCiphers: SecureSession::supportedCipherSuites(),
+            supportedPaths: $paths,
+            defaultProfile: $this->profileConfig->profile,
+            maxBitrateKbps: $this->policy->maxProxyBitrateKbps,
+            maxConcurrentStreams: $this->policy->maxConcurrentNetStreams,
+            activeStreams: $this->activeStreams,
+            onBattery: $this->onBattery,
+            onMeteredNetwork: $this->onMeteredNetwork,
+            provenance: Provenance::Measured,
+            osEnv: $this->osEnv,
+        );
+    }
+
+    /**
+     * Immediately terminate all active proxied streams and peer sessions while keeping listeners closed or ready.
+     */
+    public function panicCloseAllStreams(): void
+    {
+        foreach ($this->muxers as $mux) {
+            $mux->closeAll();
+        }
+        $this->muxers = [];
+
+        $targets = $this->targetConnections;
+        $this->targetConnections = [];
+        foreach ($targets as $target) {
+            $target->close();
+        }
+
+        $peers = $this->peerConnections;
+        $this->peerConnections = [];
+        foreach ($peers as $peer) {
+            $peer->close();
+        }
+
+        $this->activeStreams = 0;
+    }
+
+    public function close(): void
+    {
+        $this->panicCloseAllStreams();
+
+        if ($this->tcpServer !== null) {
+            $this->tcpServer->close();
+            $this->tcpServer = null;
+        }
+        if ($this->tlsServer !== null) {
+            $this->tlsServer->close();
+            $this->tlsServer = null;
+        }
+        if ($this->ephemeralPemPath !== null && is_file($this->ephemeralPemPath)) {
+            @unlink($this->ephemeralPemPath);
+            $this->ephemeralPemPath = null;
+        }
+    }
+
+    private function handlePeerConnection(ConnectionInterface $conn): void
+    {
+        if ($this->policy->isEmergencyStopped() || !$this->policy->networkEnabled) {
+            $conn->close();
+
+            return;
+        }
+
+        $connId = spl_object_id($conn);
+        $this->peerConnections[$connId] = $conn;
+
+        $buffer = '';
+        $handshake = new SessionHandshake(
+            identity: $this->identity,
+            trustStore: $this->trustStore,
+            isServer: true,
+            preferredCiphers: $this->profileConfig->preferredCiphers,
+            paddingBucketBytes: $this->profileConfig->paddingBucketBytes,
+        );
+        /** @var SecureSession|null $txSession */
+        $txSession = null;
+        /** @var SecureSession|null $rxSession */
+        $rxSession = null;
+        /** @var StreamMultiplexer|null $mux */
+        $mux = null;
+        $closed = false;
+
+        $cleanup = function () use (&$closed, $connId, $conn, &$mux): void {
+            if ($closed) {
+                return;
+            }
+            $closed = true;
+            unset($this->peerConnections[$connId], $this->muxers[$connId]);
+            $mux?->closeAll();
+            $mux = null;
+            $conn->close();
+        };
+
+        $sendEncrypted = function (Frame $inner) use ($conn, &$txSession): void {
+            if ($txSession === null) {
+                return;
+            }
+            $wire = $this->codec->encode($inner);
+            $conn->write($this->codec->encode(new Frame(['op' => 'aead'], $txSession->encrypt($wire))));
+        };
+
+        $conn->on('close', $cleanup);
+        $conn->on('error', $cleanup);
+
+        $conn->on('data', function (string $chunk) use (
+            $conn,
+            $connId,
+            &$buffer,
+            $handshake,
+            &$txSession,
+            &$rxSession,
+            &$mux,
+            &$closed,
+            $cleanup,
+            $sendEncrypted,
+        ): void {
+            if ($closed) {
+                return;
+            }
+            if ($this->policy->isEmergencyStopped()) {
+                $cleanup();
+
+                return;
+            }
+
+            $buffer .= $chunk;
+            try {
+                $frames = $this->codec->drain($buffer);
+            } catch (Throwable) {
+                $cleanup();
+
+                return;
+            }
+
+            foreach ($frames as $frame) {
+                if ($closed) {
+                    return;
+                }
+
+                if ($rxSession === null) {
+                    if (($frame->header['op'] ?? '') !== 'handshake_hello') {
+                        $conn->end($this->codec->encode(new Frame(['op' => 'handshake_error', 'error' => 'handshake required'])));
+                        $cleanup();
+
+                        return;
+                    }
+                    try {
+                        $established = $handshake->complete($frame->header);
+                        $txSession = $established;
+                        $rxSession = $established;
+                        $conn->write($this->codec->encode(new Frame(['op' => 'handshake_hello', ...$handshake->createHello()])));
+                    } catch (Throwable $e) {
+                        $conn->end($this->codec->encode(new Frame([
+                            'op' => 'handshake_error',
+                            'error' => PrivacySanitizer::sanitizeString($e->getMessage()),
+                        ])));
+                        $cleanup();
+
+                        return;
+                    }
+
+                    $remotePeerId = $established->remotePeerId;
+                    $mux = new StreamMultiplexer(
+                        isClient: false,
+                        sendBytes: static function (string $muxBytes) use (&$closed, $sendEncrypted): void {
+                            if (!$closed && $muxBytes !== '') {
+                                $sendEncrypted(new Frame(['op' => NetControlFrame::OP_MUX_DATA], $muxBytes));
+                            }
+                        },
+                        onStream: function (MuxStream $stream) use ($remotePeerId): void {
+                            $this->handleMuxStream($stream, $remotePeerId);
+                        },
+                        maxConcurrentStreams: max(1, $this->policy->maxConcurrentNetStreams),
+                    );
+                    $this->muxers[$connId] = $mux;
+                    continue;
+                }
+
+                if (($frame->header['op'] ?? '') !== 'aead') {
+                    $cleanup();
+
+                    return;
+                }
+
+                try {
+                    $inner = $this->codec->decodeSingle($rxSession->decrypt($frame->payload));
+                } catch (Throwable) {
+                    $cleanup();
+
+                    return;
+                }
+
+                $op = (string) ($inner->header['op'] ?? '');
+                if ($op === NetControlFrame::OP_MUX_DATA) {
+                    try {
+                        $mux?->feedBytes($inner->payload);
+                    } catch (Throwable) {
+                        $cleanup();
+
+                        return;
+                    }
+                } elseif ($op === NetControlFrame::OP_KEEPALIVE) {
+                    $sendEncrypted(NetControlFrame::keepaliveAck((int) ($inner->header['seq'] ?? 0)));
+                } elseif ($op === NetControlFrame::OP_REKEY) {
+                    $epoch = max(1, (int) ($inner->header['epoch'] ?? 1));
+                    // Client already switched its TX epoch; switch server RX now, send ack under old TX, then switch server TX.
+                    $rxSession = $rxSession->rekey($epoch);
+                    $sendEncrypted(NetControlFrame::rekeyAck($epoch));
+                    $txSession = $txSession?->rekey($epoch);
+                } else {
+                    $cleanup();
+
+                    return;
+                }
+            }
+        });
+    }
+
+    private function handleMuxStream(MuxStream $stream, string $remotePeerId): void
+    {
+        $this->activeStreams++;
+        $streamClosed = false;
+        $opening = false;
+        $ready = false;
+        $remoteEof = false;
+        $openBuffer = '';
+        $earlyAppBytes = '';
+        /** @var ConnectionInterface|null $target */
+        $target = null;
+
+        $cleanup = function () use (&$streamClosed, $stream, &$target): void {
+            if ($streamClosed) {
+                return;
+            }
+            $streamClosed = true;
+            $this->activeStreams = max(0, $this->activeStreams - 1);
+            if ($target !== null) {
+                unset($this->targetConnections[spl_object_id($target)]);
+                $target->close();
+                $target = null;
+            }
+            if (!$stream->isClosed()) {
+                $stream->close();
+            }
+        };
+
+        $failStream = function (string $code, string $message) use ($stream, $cleanup): void {
+            if (!$stream->isClosed() && !$stream->isLocalClosed()) {
+                try {
+                    $stream->write($this->codec->encode(NetControlFrame::error($code, $message)));
+                } catch (Throwable) {
+                    // Stream already torn down.
+                }
+            }
+            $cleanup();
+        };
+
+        $stream->onReset($cleanup);
+        $stream->onClose(static function () use (&$remoteEof, &$ready, &$target): void {
+            $remoteEof = true;
+            if ($ready && $target !== null) {
+                $target->end();
+            }
+        });
+
+        $stream->onData(function (string $chunk) use (
+            $stream,
+            $remotePeerId,
+            &$streamClosed,
+            &$opening,
+            &$ready,
+            &$remoteEof,
+            &$openBuffer,
+            &$earlyAppBytes,
+            &$target,
+            $cleanup,
+            $failStream,
+        ): void {
+            if ($streamClosed || $chunk === '') {
+                return;
+            }
+            if ($this->policy->isEmergencyStopped()) {
+                $failStream('policy_denied', 'Emergency stop is active on this host.');
+
+                return;
+            }
+
+            if ($ready && $target !== null) {
+                $this->bytesRx += strlen($chunk);
+                $this->writePaced($target, $chunk, $streamClosed);
+
+                return;
+            }
+
+            if ($opening) {
+                if (strlen($earlyAppBytes) + strlen($chunk) > 262_144) {
+                    $failStream('limit_reached', 'Early stream buffer exceeded.');
+
+                    return;
+                }
+                $earlyAppBytes .= $chunk;
+
+                return;
+            }
+
+            $openBuffer .= $chunk;
+            try {
+                $frames = $this->codec->drain($openBuffer);
+            } catch (Throwable) {
+                $failStream('policy_denied', 'Malformed net.open control frame.');
+
+                return;
+            }
+            if ($frames === []) {
+                return;
+            }
+
+            $openFrame = $frames[0];
+            if (($openFrame->header['op'] ?? '') !== NetControlFrame::OP_OPEN) {
+                $failStream('policy_denied', 'Expected net.open control frame.');
+
+                return;
+            }
+
+            // Any bytes trailing the first control frame in $openBuffer are early application data.
+            if ($openBuffer !== '') {
+                $earlyAppBytes .= $openBuffer;
+                $openBuffer = '';
+            }
+
+            $peer = $this->trustStore->get($remotePeerId);
+            if ($peer === null) {
+                $failStream('policy_denied', 'Untrusted peer.');
+
+                return;
+            }
+
+            $routeId = isset($openFrame->header['route_id']) ? trim((string) $openFrame->header['route_id']) : null;
+            if ($routeId !== null && $routeId !== '') {
+                if (!isset($this->routes[$routeId])) {
+                    $failStream('policy_denied', 'Unknown route_id.');
+
+                    return;
+                }
+                $route = $this->routes[$routeId];
+                $kind = $route['descriptor']->kind;
+                $host = $route['host'];
+                $port = $route['port'];
+            } else {
+                $kind = NetworkRouteKind::tryFrom((string) ($openFrame->header['kind'] ?? ''));
+                if ($kind === null) {
+                    $failStream('policy_denied', 'Unsupported route kind.');
+
+                    return;
+                }
+                $host = trim((string) ($openFrame->header['host'] ?? ''));
+                $port = (int) ($openFrame->header['port'] ?? 0);
+            }
+
+            $opening = true;
+            $this->authorizer->authorize(
+                peer: $peer,
+                kind: $kind,
+                host: $host,
+                port: $port,
+                runtimeContext: [
+                    'active_net_streams' => max(0, $this->activeStreams - 1),
+                    'on_battery' => $this->onBattery,
+                    'battery_percent' => $this->batteryPercent,
+                    'on_metered_network' => $this->onMeteredNetwork,
+                    'network_scope' => $this->incomingScope,
+                ],
+            )->then(
+                function (array $decision) use (
+                    $stream,
+                    $routeId,
+                    &$streamClosed,
+                    &$ready,
+                    &$remoteEof,
+                    &$earlyAppBytes,
+                    &$target,
+                    $cleanup,
+                    $failStream,
+                ): void {
+                    if ($streamClosed) {
+                        return;
+                    }
+                    if (!$decision['allowed'] || $decision['dial_ip'] === null) {
+                        $failStream($decision['code'], $decision['reason']);
+
+                        return;
+                    }
+
+                    $dialIp = $decision['dial_ip'];
+                    $dialUri = str_contains($dialIp, ':')
+                        ? "tcp://[{$dialIp}]:{$decision['dial_port']}"
+                        : "tcp://{$dialIp}:{$decision['dial_port']}";
+
+                    $this->dialConnector->connect($dialUri)->then(
+                        function (ConnectionInterface $conn) use (
+                            $stream,
+                            $routeId,
+                            &$streamClosed,
+                            &$ready,
+                            &$remoteEof,
+                            &$earlyAppBytes,
+                            &$target,
+                            $cleanup,
+                        ): void {
+                            if ($streamClosed || $this->policy->isEmergencyStopped()) {
+                                $conn->close();
+
+                                return;
+                            }
+                            $target = $conn;
+                            $this->targetConnections[spl_object_id($conn)] = $conn;
+                            $ready = true;
+
+                            $conn->on('data', function (string $data) use ($stream, &$streamClosed): void {
+                                if ($streamClosed || $data === '' || $stream->isLocalClosed() || $stream->isReset()) {
+                                    return;
+                                }
+                                if ($this->policy->isEmergencyStopped()) {
+                                    $stream->reset();
+
+                                    return;
+                                }
+                                $this->bytesTx += strlen($data);
+                                $delay = $this->limiter->consume(strlen($data));
+                                $writeChunk = static function () use ($stream, $data, &$streamClosed): void {
+                                    if (!$streamClosed && !$stream->isLocalClosed() && !$stream->isReset()) {
+                                        try {
+                                            $stream->write($data);
+                                        } catch (Throwable) {
+                                            // Stream closed concurrently.
+                                        }
+                                    }
+                                };
+                                if ($delay > 0.0) {
+                                    $this->loop->addTimer($delay, $writeChunk);
+                                } else {
+                                    $writeChunk();
+                                }
+                            });
+                            $conn->on('end', static function () use ($stream, &$streamClosed): void {
+                                if (!$streamClosed && !$stream->isLocalClosed()) {
+                                    $stream->close();
+                                }
+                            });
+                            $conn->on('close', $cleanup);
+                            $conn->on('error', $cleanup);
+
+                            try {
+                                $stream->write($this->codec->encode(NetControlFrame::ready($routeId)));
+                            } catch (Throwable) {
+                                $cleanup();
+
+                                return;
+                            }
+
+                            if ($earlyAppBytes !== '') {
+                                $this->bytesRx += strlen($earlyAppBytes);
+                                $conn->write($earlyAppBytes);
+                                $earlyAppBytes = '';
+                            }
+                            if ($remoteEof) {
+                                $conn->end();
+                            }
+                        },
+                        static function (Throwable $_) use (&$streamClosed, $failStream): void {
+                            if (!$streamClosed) {
+                                $failStream('connect_failed', 'Target service unavailable.');
+                            }
+                        },
+                    );
+                },
+                static function (Throwable $_) use (&$streamClosed, $failStream): void {
+                    if (!$streamClosed) {
+                        $failStream('policy_denied', 'Authorization error.');
+                    }
+                },
+            );
+        });
+    }
+
+    private function writePaced(ConnectionInterface $target, string $chunk, bool &$streamClosed): void
+    {
+        $delay = $this->limiter->consume(strlen($chunk));
+        if ($delay <= 0.0) {
+            $target->write($chunk);
+
+            return;
+        }
+        $this->loop->addTimer($delay, static function () use ($target, $chunk, &$streamClosed): void {
+            if (!$streamClosed) {
+                $target->write($chunk);
+            }
+        });
+    }
+}
