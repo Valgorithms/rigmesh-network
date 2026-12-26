@@ -36,7 +36,7 @@ jobs:
       - run: cmake -S native/tun_bridge -B native/tun_bridge/build
       - run: cmake --build native/tun_bridge/build
       - run: ctest --test-dir native/tun_bridge/build --output-on-failure -V
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rigmesh_tun_bridge-linux-x64
           path: native/tun_bridge/build/rigmesh_tun_bridge
@@ -51,7 +51,7 @@ jobs:
       - run: cmake -S native/tun_bridge -B native/tun_bridge/build
       - run: cmake --build native/tun_bridge/build --config Release
       - run: ctest --test-dir native/tun_bridge/build -C Release --output-on-failure -V
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: rigmesh_tun_bridge-windows-x64
           path: native/tun_bridge/build/Release/rigmesh_tun_bridge.exe
