@@ -141,6 +141,11 @@ final class NativeTunBridgeAdapter implements TunAdapterInterface
         $this->listeners[] = $onPacket;
     }
 
+    public function isConnected(): bool
+    {
+        return $this->bridgeConn !== null && $this->authenticated;
+    }
+
     public function writePacket(string $rawIpPacket): void
     {
         if ($this->bridgeConn === null || !$this->authenticated) {
