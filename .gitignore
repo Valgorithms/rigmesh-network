@@ -4,3 +4,4 @@ composer.lock
 .env
 *.pem
 *.key
+/native/tun_bridge/build/
