@@ -244,9 +244,11 @@ static int run_windows_wintun(const char *iface, int mtu, sock_t ctrl) {
 
     uint8_t frame_buf[RIGMESH_TUN_MAX_MTU + 2];
     for (;;) {
+        int got_tun_pkt = 0;
         DWORD pkt_size = 0;
         BYTE *pkt = fn_recv(session, &pkt_size);
         if (pkt != NULL) {
+            got_tun_pkt = 1;
             if (pkt_size > 0 && pkt_size <= (DWORD)mtu && validate_ip_packet_header(pkt, pkt_size)) {
                 int flen = encode_packet_frame(pkt, pkt_size, (size_t)mtu, frame_buf, sizeof(frame_buf));
                 if (flen > 0 && send_all(ctrl, frame_buf, (size_t)flen) != 0) {
@@ -257,8 +259,17 @@ static int run_windows_wintun(const char *iface, int mtu, sock_t ctrl) {
             fn_rel(session, pkt);
         }
 
-        u_long avail = 0;
-        if (ioctlsocket(ctrl, FIONREAD, &avail) == 0 && avail >= 2) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(ctrl, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = got_tun_pkt ? 0 : 1000;
+        int sel = select(0, &rfds, NULL, NULL, &tv);
+        if (sel < 0) {
+            break;
+        }
+        if (sel > 0 && FD_ISSET(ctrl, &rfds)) {
             uint8_t hdr[2];
             if (recv_all(ctrl, hdr, 2) != 0) {
                 break;
@@ -277,8 +288,6 @@ static int run_windows_wintun(const char *iface, int mtu, sock_t ctrl) {
                     fn_send(session, out_pkt);
                 }
             }
-        } else {
-            Sleep(1);
         }
     }
 

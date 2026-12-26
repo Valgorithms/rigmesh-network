@@ -17,6 +17,7 @@ use Valgorithms\Rigmesh\Network\NetworkServer;
 use Valgorithms\Rigmesh\Network\Peripheral\PeripheralRoutePreset;
 use Valgorithms\Rigmesh\Network\Vpn\InMemoryTunAdapter;
 use Valgorithms\Rigmesh\Network\Vpn\IpPacketInspector;
+use Valgorithms\Rigmesh\Network\Vpn\NativeTunBridgeAdapter;
 use Valgorithms\Rigmesh\Network\Vpn\RouteGuard;
 use Valgorithms\Rigmesh\Network\Vpn\VpnPacketCodec;
 use Valgorithms\Rigmesh\Network\Vpn\WireGuardConfigGenerator;
@@ -257,5 +258,34 @@ final class VpnAndPeripheralTest extends TestCase
         $server->close();
         $clientTun->close();
         $serverTun->close();
+    }
+
+    public function testNativeTunBridgeAdapterRejectsMissingBinaryAndReportsConnectionState(): void
+    {
+        $loop = new StreamSelectLoop();
+        $missingPath = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rigmesh-nonexistent-tun-bridge-' . bin2hex(random_bytes(8));
+        $adapter = new NativeTunBridgeAdapter($missingPath, $loop);
+
+        self::assertFalse($adapter->isConnected());
+
+        try {
+            $adapter->open('rigmesh-test0', 1420);
+            self::fail('Expected RuntimeException when native TUN bridge binary does not exist.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('not found', $e->getMessage());
+        }
+        self::assertFalse($adapter->isConnected());
+
+        $pkt = self::buildIpv4TcpPacket('10.8.0.2', '93.184.216.34', 53000, 443, 'offline');
+        try {
+            $adapter->writePacket($pkt);
+            self::fail('Expected RuntimeException when writing to a disconnected native TUN bridge.');
+        } catch (RuntimeException $e) {
+            self::assertStringContainsString('not connected', $e->getMessage());
+        }
+
+        $adapter->close();
+        $adapter->close();
+        self::assertFalse($adapter->isConnected());
     }
 }
