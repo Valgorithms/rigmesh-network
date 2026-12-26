@@ -18,7 +18,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -38,8 +38,41 @@ jobs:
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
 
+  build-linux-tun-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/tun_bridge -B native/tun_bridge/build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build native/tun_bridge/build
+      - run: ctest --test-dir native/tun_bridge/build --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh-tun-bridge-linux-x86_64
+          path: native/tun_bridge/build/rigmesh_tun_bridge
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows-tun-bridge:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native/tun_bridge -B native/tun_bridge/build
+      - run: cmake --build native/tun_bridge/build --config Release
+      - run: ctest --test-dir native/tun_bridge/build -C Release --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh-tun-bridge-windows-x86_64
+          path: native/tun_bridge/build/Release/rigmesh_tun_bridge.exe
+          if-no-files-found: error
+          retention-days: 1
+
   release:
-    needs: verify
+    needs: [verify, build-linux-tun-bridge, build-windows-tun-bridge]
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -125,6 +158,20 @@ jobs:
               fh.write(f"next_tag={next_tag}\n")
           PY
 
+      - name: Download Linux rigmesh_tun_bridge artifact
+        if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: rigmesh-tun-bridge-linux-x86_64
+          path: linux-tun
+
+      - name: Download Windows rigmesh_tun_bridge artifact
+        if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: rigmesh-tun-bridge-windows-x86_64
+          path: win-tun
+
       - name: Build and publish GitHub Release
         if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
         env:
@@ -138,7 +185,12 @@ jobs:
           rm -rf release-dist
           mkdir -p release-dist
           ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
+          LINUX_BIN="rigmesh-tun-bridge-${NEXT_TAG}-linux-x86_64"
+          WIN_BIN="rigmesh-tun-bridge-${NEXT_TAG}-windows-x86_64.exe"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
+          cp "linux-tun/rigmesh_tun_bridge" "release-dist/${LINUX_BIN}"
+          chmod +x "release-dist/${LINUX_BIN}"
+          cp "win-tun/rigmesh_tun_bridge.exe" "release-dist/${WIN_BIN}"
 
           python3 - <<'PY'
           import datetime
@@ -176,7 +228,7 @@ jobs:
 
           (
             cd release-dist
-            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" release-manifest.json > SHA256SUMS.txt
+            sha256sum "${ARCHIVE}" "${LINUX_BIN}" "${WIN_BIN}" release-manifest.json > SHA256SUMS.txt
           )
 
           gh release create "${NEXT_TAG}" release-dist/* \
