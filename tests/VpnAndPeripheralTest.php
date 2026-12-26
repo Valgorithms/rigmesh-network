@@ -245,6 +245,8 @@ final class VpnAndPeripheralTest extends TestCase
         $status = $server->status();
         self::assertTrue($status['vpn_attached']);
         self::assertSame(1, $status['vpn_dropped_packets']);
+        self::assertSame(['ssrf_blocked:tcp:80' => 1], $status['vpn_drop_breakdown']);
+        self::assertStringNotContainsString('169.254.169.254', (string) json_encode($status['vpn_drop_breakdown']));
 
         // Panic close tears down VPN stream immediately.
         $server->panicCloseAllStreams();

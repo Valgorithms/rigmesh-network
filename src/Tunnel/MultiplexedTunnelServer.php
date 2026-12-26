@@ -98,6 +98,9 @@ final class MultiplexedTunnelServer
     private array $vpnStreamSinks = [];
     private bool $tunListenerBound = false;
     private int $vpnDroppedPackets = 0;
+    /** @var array<string, int> Sanitized drop counters keyed by code:proto:dst_port (no IPs). */
+    private array $vpnDropBreakdown = [];
+    private const int MAX_VPN_DROP_KEYS = 64;
     private readonly bool $allowTestNonPublicOverride;
 
     public function __construct(
@@ -231,6 +234,16 @@ final class MultiplexedTunnelServer
     public function vpnDroppedPackets(): int
     {
         return $this->vpnDroppedPackets;
+    }
+
+    /**
+     * Sanitized IP-free VPN drop counters keyed by `code:proto:dst_port` (bounded to 64 keys + `other`).
+     *
+     * @return array<string, int>
+     */
+    public function vpnDropBreakdown(): array
+    {
+        return $this->vpnDropBreakdown;
     }
 
     /**
@@ -1182,6 +1195,25 @@ final class MultiplexedTunnelServer
                 );
                 if (!$check['allowed']) {
                     $this->vpnDroppedPackets++;
+                    $code = $check['code'] !== '' ? $check['code'] : 'denied';
+                    $info = $check['info'];
+                    if ($info === null) {
+                        $dropKey = $code;
+                    } else {
+                        $protoName = match ($info['protocol']) {
+                            IpPacketInspector::PROTO_TCP => 'tcp',
+                            IpPacketInspector::PROTO_UDP => 'udp',
+                            1 => 'icmp',
+                            58 => 'icmpv6',
+                            default => 'proto_' . $info['protocol'],
+                        };
+                        $portLabel = $info['dst_port'] !== null ? (string) $info['dst_port'] : 'none';
+                        $dropKey = "{$code}:{$protoName}:{$portLabel}";
+                    }
+                    if (!isset($this->vpnDropBreakdown[$dropKey]) && count($this->vpnDropBreakdown) >= self::MAX_VPN_DROP_KEYS) {
+                        $dropKey = 'other';
+                    }
+                    $this->vpnDropBreakdown[$dropKey] = ($this->vpnDropBreakdown[$dropKey] ?? 0) + 1;
                     continue;
                 }
                 $this->bytesRx += strlen($pkt);

@@ -155,6 +155,7 @@ final class NetworkServer
             'bytes_rx' => $this->server->bytesRx(),
             'vpn_attached' => $this->server->tunAdapter() !== null,
             'vpn_dropped_packets' => $this->server->vpnDroppedPackets(),
+            'vpn_drop_breakdown' => $this->server->vpnDropBreakdown(),
             'routes' => array_map(static fn (NetworkRouteDescriptor $r): array => $r->toArray(), $this->server->routes()),
             'exit' => $this->server->exitDescriptor()->toArray(),
         ];
