@@ -53,6 +53,12 @@ final class PeripheralRoutePreset
                 'transport' => 'tcp',
                 'display_name' => 'Rigmesh HID Bridge',
             ],
+            'fah_bastet' => [
+                'kind' => NetworkRouteKind::Loopback,
+                'default_port' => 7396,
+                'transport' => 'tcp',
+                'display_name' => 'Folding@home Bastet Control',
+            ],
         ];
     }
 

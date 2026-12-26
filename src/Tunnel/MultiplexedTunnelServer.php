@@ -208,6 +208,26 @@ final class MultiplexedTunnelServer
     }
 
     /**
+     * Register a loopback-only Folding@home Bastet control route pinned strictly to 127.0.0.1:<port>.
+     */
+    public function registerFahControlRoute(string $routeId = 'fah-bastet', int $port = 7396): NetworkRouteDescriptor
+    {
+        if ($port < 1024 || $port > 65535) {
+            throw new InvalidArgumentException('Folding@home control port must be between 1024 and 65535.');
+        }
+        $preset = PeripheralRoutePreset::get('fah_bastet');
+
+        return $this->registerRoute(
+            routeId: $routeId,
+            displayName: $preset['display_name'] ?? 'Folding@home Bastet Control',
+            kind: NetworkRouteKind::Loopback,
+            targetHost: '127.0.0.1',
+            targetPort: $port,
+            transport: $preset['transport'] ?? 'tcp',
+        );
+    }
+
+    /**
      * Attach an OS-native or in-memory L3 TUN adapter for Phase 2 VPN exit routing.
      */
     public function attachTunAdapter(TunAdapterInterface $tun): void
