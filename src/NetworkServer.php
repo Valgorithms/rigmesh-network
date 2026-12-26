@@ -93,6 +93,11 @@ final class NetworkServer
         return $this->server->registerPeripheralRoute($routeId, $presetName, $targetHost, $portOverride, $displayName);
     }
 
+    public function registerFahControlRoute(string $routeId = 'fah-bastet', int $port = 7396): NetworkRouteDescriptor
+    {
+        return $this->server->registerFahControlRoute($routeId, $port);
+    }
+
     public function attachTunAdapter(TunAdapterInterface $tun): void
     {
         $this->server->attachTunAdapter($tun);
