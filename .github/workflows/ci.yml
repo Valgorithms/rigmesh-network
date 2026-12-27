@@ -57,3 +57,34 @@ jobs:
           path: native/tun_bridge/build/Release/rigmesh_tun_bridge.exe
           if-no-files-found: error
           retention-days: 14
+
+  bt-bridge-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/bt_bridge -B native/bt_bridge/build
+      - run: cmake --build native/bt_bridge/build
+      - run: ctest --test-dir native/bt_bridge/build --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh_bt_bridge-linux-x64
+          path: native/bt_bridge/build/rigmesh_bt_bridge
+          if-no-files-found: error
+          retention-days: 14
+
+  bt-bridge-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native/bt_bridge -B native/bt_bridge/build
+      - run: cmake --build native/bt_bridge/build --config Release
+      - run: ctest --test-dir native/bt_bridge/build -C Release --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh_bt_bridge-windows-x64
+          path: native/bt_bridge/build/Release/rigmesh_bt_bridge.exe
+          if-no-files-found: error
+          retention-days: 14

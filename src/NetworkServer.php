@@ -18,6 +18,7 @@ use Valgorithms\Rigmesh\Protocol\Enum\TrafficProfile;
 use Valgorithms\Rigmesh\Security\DeviceIdentity;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\BluetoothTransport;
 
 /**
  * Top-level host façade for rigmesh-network, wired into Valgorithms\Rigmesh\Node.
@@ -70,6 +71,30 @@ final class NetworkServer
     public function tlsAddress(): ?string
     {
         return $this->server->tlsAddress();
+    }
+
+    public function listenBluetooth(
+        string $btBridgeBinaryPath,
+        string $uuid = BluetoothTransport::RIGMESH_SPP_UUID,
+        ?int $channel = null,
+        string $serviceName = 'Rigmesh Network RFCOMM',
+    ): string {
+        return $this->server->listenBluetooth($btBridgeBinaryPath, $uuid, $channel, $serviceName);
+    }
+
+    public function enableBluetoothPan(bool $enabled = true): void
+    {
+        $this->server->enableBluetoothPan($enabled);
+    }
+
+    public function bluetoothBridgeRunning(): bool
+    {
+        return $this->server->bluetoothBridgeRunning();
+    }
+
+    public function bluetoothUuid(): ?string
+    {
+        return $this->server->bluetoothUuid();
     }
 
     public function registerRoute(
@@ -154,6 +179,8 @@ final class NetworkServer
         return [
             'listening_tcp' => $this->server->address() !== null,
             'listening_tls' => $this->server->tlsAddress() !== null,
+            'listening_bluetooth' => $this->server->bluetoothBridgeRunning(),
+            'bluetooth_uuid' => $this->server->bluetoothUuid(),
             'active_peers' => $this->server->activePeers(),
             'active_streams' => $this->server->activeStreams(),
             'bytes_tx' => $this->server->bytesTx(),

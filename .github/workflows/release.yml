@@ -69,8 +69,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-linux-bt-bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/bt_bridge -B native/bt_bridge/build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build native/bt_bridge/build
+      - run: ctest --test-dir native/bt_bridge/build --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh-bt-bridge-linux-x86_64
+          path: native/bt_bridge/build/rigmesh_bt_bridge
+          if-no-files-found: error
+          retention-days: 1
+
+  build-windows-bt-bridge:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native/bt_bridge -B native/bt_bridge/build
+      - run: cmake --build native/bt_bridge/build --config Release
+      - run: ctest --test-dir native/bt_bridge/build -C Release --output-on-failure -V
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rigmesh-bt-bridge-windows-x86_64
+          path: native/bt_bridge/build/Release/rigmesh_bt_bridge.exe
+          if-no-files-found: error
+          retention-days: 1
+
   release:
-    needs: [verify, build-linux-tun-bridge, build-windows-tun-bridge]
+    needs: [verify, build-linux-tun-bridge, build-windows-tun-bridge, build-linux-bt-bridge, build-windows-bt-bridge]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -172,6 +203,20 @@ jobs:
           name: rigmesh-tun-bridge-windows-x86_64
           path: win-tun
 
+      - name: Download Linux rigmesh_bt_bridge artifact
+        if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: rigmesh-bt-bridge-linux-x86_64
+          path: linux-bt
+
+      - name: Download Windows rigmesh_bt_bridge artifact
+        if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: rigmesh-bt-bridge-windows-x86_64
+          path: win-bt
+
       - name: Build and publish GitHub Release
         if: steps.semver.outputs.should_release == 'true' && env.DRY_RUN != 'true'
         env:
@@ -187,10 +232,15 @@ jobs:
           ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
           LINUX_BIN="rigmesh-tun-bridge-${NEXT_TAG}-linux-x86_64"
           WIN_BIN="rigmesh-tun-bridge-${NEXT_TAG}-windows-x86_64.exe"
+          LINUX_BT_BIN="rigmesh-bt-bridge-${NEXT_TAG}-linux-x86_64"
+          WIN_BT_BIN="rigmesh-bt-bridge-${NEXT_TAG}-windows-x86_64.exe"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
           cp "linux-tun/rigmesh_tun_bridge" "release-dist/${LINUX_BIN}"
           chmod +x "release-dist/${LINUX_BIN}"
           cp "win-tun/rigmesh_tun_bridge.exe" "release-dist/${WIN_BIN}"
+          cp "linux-bt/rigmesh_bt_bridge" "release-dist/${LINUX_BT_BIN}"
+          chmod +x "release-dist/${LINUX_BT_BIN}"
+          cp "win-bt/rigmesh_bt_bridge.exe" "release-dist/${WIN_BT_BIN}"
 
           python3 - <<'PY'
           import datetime
@@ -228,7 +278,7 @@ jobs:
 
           (
             cd release-dist
-            sha256sum "${ARCHIVE}" "${LINUX_BIN}" "${WIN_BIN}" release-manifest.json > SHA256SUMS.txt
+            sha256sum "${ARCHIVE}" "${LINUX_BIN}" "${WIN_BIN}" "${LINUX_BT_BIN}" "${WIN_BT_BIN}" release-manifest.json > SHA256SUMS.txt
           )
 
           gh release create "${NEXT_TAG}" release-dist/* \

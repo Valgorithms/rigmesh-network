@@ -5,3 +5,4 @@ composer.lock
 *.pem
 *.key
 /native/tun_bridge/build/
+/native/bt_bridge/build/

@@ -44,6 +44,9 @@ final class NetworkConditionDetector
         }
 
         $scope = $signals['network_scope'] ?? null;
+        if ($scope === NetworkScope::Bluetooth) {
+            return TrafficProfileConfig::forProfile(TrafficProfile::Bluetooth);
+        }
         if ($scope === NetworkScope::Loopback || $scope === NetworkScope::Lan) {
             return TrafficProfileConfig::forProfile(TrafficProfile::DirectLan);
         }
