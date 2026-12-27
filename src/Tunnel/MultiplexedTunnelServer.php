@@ -17,6 +17,7 @@ use React\Socket\SocketServer;
 use Throwable;
 use Valgorithms\Rigmesh\Network\Acl\LanTargetRule;
 use Valgorithms\Rigmesh\Network\Acl\TargetAuthorizer;
+use Valgorithms\Rigmesh\Network\Bluetooth\NativeBluetoothBridge;
 use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
 use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
 use Valgorithms\Rigmesh\Network\Failover\TlsCertificateGenerator;
@@ -44,6 +45,7 @@ use Valgorithms\Rigmesh\Security\SecureSession;
 use Valgorithms\Rigmesh\Security\SessionHandshake;
 use Valgorithms\Rigmesh\Security\SharePolicy;
 use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Transport\BluetoothTransport;
 use Valgorithms\Rigmesh\Transport\Mux\MuxStream;
 use Valgorithms\Rigmesh\Transport\Mux\StreamMultiplexer;
 
@@ -71,6 +73,9 @@ final class MultiplexedTunnelServer
 
     private ?ServerInterface $tcpServer = null;
     private ?ServerInterface $tlsServer = null;
+    private ?ServerInterface $btInternalTcpServer = null;
+    private ?NativeBluetoothBridge $btBridge = null;
+    private bool $bluetoothPanEnabled = false;
     private ?string $ephemeralPemPath = null;
 
     /** @var array<string, array{descriptor: NetworkRouteDescriptor, host: string, port: int}> */
@@ -329,6 +334,66 @@ final class MultiplexedTunnelServer
         return $this->tlsServer?->getAddress();
     }
 
+    /**
+     * Launch the native C11 `rigmesh_bt_bridge` RFCOMM SPP listener bridged to a dedicated
+     * internal loopback socket so Bluetooth peers get full RIGMESH-HS-V2 + AEAD + SharePolicy
+     * enforcement under NetworkScope::Bluetooth without exposing extra LAN TCP ports.
+     */
+    public function listenBluetooth(
+        string $btBridgeBinaryPath,
+        string $uuid = BluetoothTransport::RIGMESH_SPP_UUID,
+        ?int $channel = null,
+        string $serviceName = 'Rigmesh Network RFCOMM',
+    ): string {
+        if ($this->btBridge !== null && $this->btBridge->isServerRunning()) {
+            $activeUuid = $this->btBridge->serverUuid() ?? $uuid;
+
+            return 'bt+rfcomm://local?uuid=' . $activeUuid;
+        }
+
+        if ($this->btInternalTcpServer === null) {
+            $internal = new SocketServer('127.0.0.1:0', [], $this->loop);
+            $internal->on('connection', function (ConnectionInterface $conn): void {
+                $this->handlePeerConnection($conn, NetworkScope::Bluetooth);
+            });
+            $this->btInternalTcpServer = $internal;
+        }
+
+        $bridge = new NativeBluetoothBridge($btBridgeBinaryPath, $this->loop);
+        try {
+            $bridge->startServerBridge(
+                forwardLoopbackUri: (string) $this->btInternalTcpServer->getAddress(),
+                uuid: $uuid,
+                channel: $channel,
+                serviceName: $serviceName,
+            );
+        } catch (Throwable $e) {
+            $bridge->close();
+            $this->btInternalTcpServer->close();
+            $this->btInternalTcpServer = null;
+            throw $e;
+        }
+
+        $this->btBridge = $bridge;
+
+        return 'bt+rfcomm://local?uuid=' . ($bridge->serverUuid() ?? strtolower(trim($uuid)));
+    }
+
+    public function enableBluetoothPan(bool $enabled = true): void
+    {
+        $this->bluetoothPanEnabled = $enabled;
+    }
+
+    public function bluetoothBridgeRunning(): bool
+    {
+        return $this->btBridge !== null && $this->btBridge->isServerRunning();
+    }
+
+    public function bluetoothUuid(): ?string
+    {
+        return $this->btBridge?->serverUuid();
+    }
+
     public function activeStreams(): int
     {
         return $this->activeStreams;
@@ -357,6 +422,12 @@ final class MultiplexedTunnelServer
         }
         if ($this->tlsServer !== null) {
             $paths[] = NetworkPathKind::TlsTcp;
+        }
+        if ($this->bluetoothPanEnabled || $this->incomingScope === NetworkScope::Bluetooth) {
+            $paths[] = NetworkPathKind::BluetoothPan;
+        }
+        if ($this->bluetoothBridgeRunning()) {
+            $paths[] = NetworkPathKind::BluetoothRfcomm;
         }
         if ($paths === []) {
             $paths[] = NetworkPathKind::DirectLanTcp;
@@ -419,19 +490,29 @@ final class MultiplexedTunnelServer
             $this->tlsServer->close();
             $this->tlsServer = null;
         }
+        if ($this->btBridge !== null) {
+            $this->btBridge->close();
+            $this->btBridge = null;
+        }
+        if ($this->btInternalTcpServer !== null) {
+            $this->btInternalTcpServer->close();
+            $this->btInternalTcpServer = null;
+        }
         if ($this->ephemeralPemPath !== null && is_file($this->ephemeralPemPath)) {
             @unlink($this->ephemeralPemPath);
             $this->ephemeralPemPath = null;
         }
     }
 
-    private function handlePeerConnection(ConnectionInterface $conn): void
+    private function handlePeerConnection(ConnectionInterface $conn, ?NetworkScope $scopeOverride = null): void
     {
         if ($this->policy->isEmergencyStopped() || !$this->policy->networkEnabled) {
             $conn->close();
 
             return;
         }
+
+        $effectiveScope = $scopeOverride ?? $this->incomingScope;
 
         $connId = spl_object_id($conn);
         $this->peerConnections[$connId] = $conn;
@@ -500,6 +581,7 @@ final class MultiplexedTunnelServer
             &$handshakeTimer,
             $cleanup,
             $sendEncrypted,
+            $effectiveScope,
         ): void {
             if ($closed) {
                 return;
@@ -559,8 +641,8 @@ final class MultiplexedTunnelServer
                                 $sendEncrypted(new Frame(['op' => NetControlFrame::OP_MUX_DATA], $muxBytes));
                             }
                         },
-                        onStream: function (MuxStream $stream) use ($remotePeerId, $conn, $peerBackpressure): void {
-                            $this->handleMuxStream($stream, $remotePeerId, $conn, $peerBackpressure);
+                        onStream: function (MuxStream $stream) use ($remotePeerId, $conn, $peerBackpressure, $effectiveScope): void {
+                            $this->handleMuxStream($stream, $remotePeerId, $conn, $peerBackpressure, $effectiveScope);
                         },
                         maxConcurrentStreams: max(1, $this->policy->maxConcurrentNetStreams),
                     );
@@ -622,7 +704,9 @@ final class MultiplexedTunnelServer
         string $remotePeerId,
         ConnectionInterface $peerConn,
         object $peerBackpressure,
+        ?NetworkScope $effectiveScope = null,
     ): void {
+        $resolvedScope = $effectiveScope ?? $this->incomingScope;
         $this->activeStreams++;
         $streamClosed = false;
         $opening = false;
@@ -876,6 +960,7 @@ final class MultiplexedTunnelServer
             $pumpTx,
             $cleanup,
             $failStream,
+            $resolvedScope,
         ): void {
             if ($streamClosed || $chunk === '') {
                 return;
@@ -978,6 +1063,7 @@ final class MultiplexedTunnelServer
                     $earlyAppBytes,
                     $cleanup,
                     $failStream,
+                    $resolvedScope,
                 );
 
                 return;
@@ -992,7 +1078,7 @@ final class MultiplexedTunnelServer
                     'on_battery' => $this->onBattery,
                     'battery_percent' => $this->batteryPercent,
                     'on_metered_network' => $this->onMeteredNetwork,
-                    'network_scope' => $this->incomingScope,
+                    'network_scope' => $resolvedScope,
                 ],
             )->then(
                 function (array $decision) use (
@@ -1157,6 +1243,7 @@ final class MultiplexedTunnelServer
         string &$earlyAppBytes,
         callable $cleanup,
         callable $failStream,
+        ?NetworkScope $effectiveScope = null,
     ): void {
         if ($openTimer !== null) {
             $this->loop->cancelTimer($openTimer);
@@ -1176,7 +1263,7 @@ final class MultiplexedTunnelServer
                 'on_battery' => $this->onBattery,
                 'battery_percent' => $this->batteryPercent,
                 'on_metered_network' => $this->onMeteredNetwork,
-                'network_scope' => $this->incomingScope,
+                'network_scope' => $effectiveScope ?? $this->incomingScope,
             ],
         );
         if (!$decision->allowed) {

@@ -111,6 +111,23 @@ final readonly class TrafficProfileConfig
                 rekeyAfterPackets: 500_000,
                 requireOuterTls: false,
             ),
+            TrafficProfile::Bluetooth => new self(
+                profile: TrafficProfile::Bluetooth,
+                preferredCiphers: $filter([CipherSuite::XChaCha20Poly1305, CipherSuite::Aes256Gcm]),
+                pathLadder: [
+                    NetworkPathKind::BluetoothPan,
+                    NetworkPathKind::BluetoothRfcomm,
+                    NetworkPathKind::DirectLanTcp,
+                    NetworkPathKind::TlsTcp,
+                    NetworkPathKind::BlindRelayTls,
+                ],
+                paddingBucketBytes: 0,
+                maxChunkBytes: 1_024, // Bluetooth EDR RFCOMM/BNEP-friendly payload
+                keepaliveSeconds: 45,
+                rekeyAfterBytes: 134_217_728, // 128 MiB
+                rekeyAfterPackets: 250_000,
+                requireOuterTls: false,
+            ),
             TrafficProfile::Auto => new self(
                 profile: TrafficProfile::Auto,
                 preferredCiphers: $filter([CipherSuite::Aes256Gcm, CipherSuite::XChaCha20Poly1305, CipherSuite::Aegis256]),
@@ -119,6 +136,8 @@ final readonly class TrafficProfileConfig
                     NetworkPathKind::DirectWanUdp,
                     NetworkPathKind::DirectWanTcp,
                     NetworkPathKind::TlsTcp,
+                    NetworkPathKind::BluetoothPan,
+                    NetworkPathKind::BluetoothRfcomm,
                     NetworkPathKind::BlindRelayTcp,
                     NetworkPathKind::BlindRelayTls,
                 ],

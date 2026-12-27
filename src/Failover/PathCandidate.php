@@ -37,4 +37,19 @@ final readonly class PathCandidate
     {
         return $this->kind === NetworkPathKind::BlindRelayTcp || $this->kind === NetworkPathKind::BlindRelayTls;
     }
+
+    public function usesBluetooth(): bool
+    {
+        return $this->kind === NetworkPathKind::BluetoothPan || $this->kind === NetworkPathKind::BluetoothRfcomm;
+    }
+
+    public function isBluetoothPan(): bool
+    {
+        return $this->kind === NetworkPathKind::BluetoothPan;
+    }
+
+    public function isBluetoothRfcomm(): bool
+    {
+        return $this->kind === NetworkPathKind::BluetoothRfcomm;
+    }
 }

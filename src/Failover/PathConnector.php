@@ -15,6 +15,7 @@ use React\Socket\SecureConnector;
 use RuntimeException;
 use Throwable;
 use Valgorithms\Rigmesh\Network\Acl\IpRangeMatcher;
+use Valgorithms\Rigmesh\Network\Bluetooth\BluetoothEndpoint;
 use Valgorithms\Rigmesh\Network\Dns\DnsResolverInterface;
 use Valgorithms\Rigmesh\Network\Dns\ReactAsyncDnsResolver;
 use Valgorithms\Rigmesh\Protocol\Enum\NetworkPathKind;
@@ -32,17 +33,24 @@ final class PathConnector
     private readonly ConnectorInterface $tcpConnector;
     private readonly DnsResolverInterface $dnsResolver;
     private readonly bool $customConnectorProvided;
+    /** @var (callable(BluetoothEndpoint): PromiseInterface<ConnectionInterface>)|null */
+    private $bluetoothDialer;
 
+    /**
+     * @param (callable(BluetoothEndpoint): PromiseInterface<ConnectionInterface>)|null $bluetoothDialer
+     */
     public function __construct(
         ?LoopInterface $loop = null,
         ?ConnectorInterface $tcpConnector = null,
         ?DnsResolverInterface $dnsResolver = null,
+        ?callable $bluetoothDialer = null,
     ) {
         $this->loop = $loop ?? Loop::get();
         $this->customConnectorProvided = $tcpConnector !== null;
         // Disable internal Connector timeout so PathCandidate::$timeoutSeconds is authoritative (even > 5s).
         $this->tcpConnector = $tcpConnector ?? new Connector(['dns' => false, 'timeout' => false], $this->loop);
         $this->dnsResolver = $dnsResolver ?? new ReactAsyncDnsResolver($this->loop);
+        $this->bluetoothDialer = $bluetoothDialer;
     }
 
     /**
@@ -143,6 +151,19 @@ final class PathConnector
      */
     private function dialCandidate(PathCandidate $candidate, string $dialUri): PromiseInterface
     {
+        if ($candidate->isBluetoothRfcomm()) {
+            try {
+                $endpoint = BluetoothEndpoint::parse($candidate->uri);
+            } catch (Throwable $e) {
+                return reject(new RuntimeException(PrivacySanitizer::sanitizeString($e->getMessage())));
+            }
+            if ($this->bluetoothDialer === null) {
+                return reject(new RuntimeException('Bluetooth RFCOMM dialer is not configured.'));
+            }
+
+            return ($this->bluetoothDialer)($endpoint);
+        }
+
         $parts = parse_url($dialUri);
         $host = is_array($parts) ? (string) ($parts['host'] ?? '') : '';
         $port = is_array($parts) ? (int) ($parts['port'] ?? 0) : 0;
@@ -197,6 +218,12 @@ final class PathConnector
     private function normalizeDialUri(PathCandidate $candidate): string
     {
         $uri = trim($candidate->uri);
+        if ($candidate->isBluetoothRfcomm()) {
+            return $uri;
+        }
+        if ($candidate->isBluetoothPan()) {
+            $uri = preg_replace('#^bt\+pan://#i', '', $uri) ?? $uri;
+        }
         if ($candidate->usesOuterTls()) {
             $uri = preg_replace('#^(tcp|tls)://#i', '', $uri) ?? $uri;
 
