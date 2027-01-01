@@ -40,7 +40,7 @@ final class SystemNameserverDiscovery
      */
     private static function discoverPosixResolvConf(string $path = '/etc/resolv.conf'): array
     {
-        if (!is_readable($path)) {
+        if (!is_file($path)) {
             return [];
         }
         $lines = @file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
